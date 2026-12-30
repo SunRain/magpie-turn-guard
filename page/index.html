@@ -6,6 +6,8 @@
   <title>百轮守护 · Magpie Turn Guard</title>
   <link rel="stylesheet" href="style.css">
   <script src="_magpie/bridge.js"></script>
+  <script src="settings.js" defer></script>
+  <script src="handoff.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -42,7 +44,10 @@
       <p id="health-advice" role="status">显示最近一次显式 Pirten Responses 请求。</p>
       <div class="health-footer">
         <span id="health-listener">等待监听状态</span>
-        <span id="health-result">暂无交接记录</span>
+        <div id="health-result" aria-live="polite">暂无交接记录</div>
+        <button type="button" class="btn-secondary btn-compact" id="handoff-inspect">复制检查记录命令</button>
+        <button type="button" class="btn-secondary btn-compact" id="handoff-reopen">复制重开线程命令</button>
+        <button type="button" class="btn-secondary btn-compact" id="handoff-reconcile">复制核对异常命令</button>
         <button type="button" class="btn-secondary btn-compact" id="health-resume">复制手动续接指令</button>
       </div>
       <span id="health-copy" role="status"></span>
@@ -165,9 +170,11 @@
           <label for="pirten-project">Codex 项目根目录（每行一个绝对路径）</label>
           <textarea id="pirten-project" rows="3" placeholder="C:\work\project-a&#10;/path/to/project-b" spellcheck="false"></textarea>
           <label class="check-item"><input type="checkbox" id="pirten-auto">启用 Pirten 交接监听</label>
-          <label class="check-item"><input type="checkbox" id="pirten-desktop">交接时打开 Codex 桌面新对话（macOS）</label>
+          <label class="check-item"><input type="checkbox" id="pirten-desktop">交接时打开 Codex 桌面（Linux / macOS）</label>
           <label class="check-item"><input type="checkbox" id="pirten-desktop-auto">全自动：直接执行并打开同一会话，无需点发送</label>
-          <p class="hint">仅开启桌面新对话时预填草稿。全自动由 CLI 执行，桌面能否实时同步或停止取决于客户端，请勿重复发送。关闭桌面选项则仅后台执行。</p>
+          <label class="check-item" id="pirten-confirm-row" hidden><input type="checkbox" id="pirten-confirm">确认在 Linux 为上述项目启用所选桌面模式</label>
+          <p class="hint">仅打开桌面时预填草稿，请核对项目、供应商和模型后手动发送。Linux 全自动由 CLI 执行一次，即使桌面不可用也会执行，结束后请求打开同一会话。请勿重复发送。</p>
+          <p class="hint">Linux 需 ChatGPT Desktop、共享 CODEX_HOME 和 codex:// 关联。变更模式或项目后请重新确认。关闭桌面选项时仅后台执行。关闭监听后已接任务仍会执行。</p>
           <p class="hint">仅添加可信项目。首次启用会在缺少规则时追加项目 AGENTS.md，并核对本机 Codex 交接记录。后台 CLI 使用工作区写权限。关闭监听后可编辑目录。</p>
           <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
         </div>

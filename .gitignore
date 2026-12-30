@@ -1,6 +1,7 @@
 .DS_Store
 Thumbs.db
 node_modules/
+__pycache__/
 dist/
 *.zip
 *.tgz
@@ -9,3 +10,6 @@ dist/
 /page/session.css
 /page/listener.css
 /page/*.css.*.tmp
+.helloagents/
+.pi/
+.unipi/

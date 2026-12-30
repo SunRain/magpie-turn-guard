@@ -7,30 +7,58 @@ import { createInterface } from 'node:readline'
 import { publish } from './snapshot.js'
 
 const watchers = new Map()
-let lastResult = 0
-let resultTime = 0
+const draining = new Set()
+const results = new Map()
+const execution = ['none', 'starting', 'running', 'completed', 'draft', 'failed', 'uncertain']
+const desktopStates = ['notRequested', 'pending', 'requested', 'failed', 'unavailable', 'unknown', 'unverified']
+const listenerStates = ['waiting', 'ready', 'blocked', 'corrupt', 'invalid', 'ambiguous', 'stopped', 'skipped', 'policy', 'io', 'confirm']
+let revision = 0
 let heartbeat
+let rows = new Map()
+let monitoring = false
 
-function listenerStatus(result) {
-  if (result) {
-    lastResult = result
-    resultTime = Date.now()
+function listenerStatus() {
+  const counters = { heartbeat: Date.now(), revision, ready: 0, total: rows.size, draining: draining.size }
+  for (const [project, line] of rows) {
+    const entry = watchers.get(project)
+    const last = results.get(project)
+    const state = entry?.state || last?.state || 'stopped'
+    if (entry?.ready) counters.ready++
+    counters['state' + line] = listenerStates.indexOf(state)
+    counters['exec' + line] = execution.indexOf(last?.execution || 'none')
+    counters['desk' + line] = desktopStates.indexOf(last?.desktop || 'notRequested')
+    counters['time' + line] = last?.time || 0
+    counters['available' + line] = entry?.available === false ? 0 : 1
   }
-  const ready = Array.from(watchers.values()).filter(entry => entry.ready).length
-  publish('listener', { ready, total: watchers.size, result: lastResult, resultTime, heartbeat: Date.now() })
+  publish('listener', counters)
+  if (!monitoring && !draining.size) clearInterval(heartbeat)
 }
 
-function watcherMessage(entry, line) {
-  console.log(entry.label, line)
-  if (line.includes('已开始监听')) entry.ready = true
-  if (line.includes('续跑结束')) listenerStatus(1)
-  else if (line.includes('已请求打开 Codex')) listenerStatus(2)
-  else if (line.includes('启动失败')) listenerStatus(3)
-  else if (line.includes('待核对')) listenerStatus(4)
-  else if (line.includes('交接记录损坏')) listenerStatus(5)
-  else if (line.includes('正在创建新的')) listenerStatus(6)
-  else if (line.includes('未匹配到有效')) listenerStatus(7)
-  else if (line.includes('已开始监听')) listenerStatus()
+function watcherMessage(project, entry, line) {
+  let data
+  try { data = JSON.parse(line) } catch { return }
+  if (!data || typeof data !== 'object') return
+  const current = watchers.get(project) === entry
+  if (!current && (!draining.has(entry) || data.event !== 'progress')) return
+  const last = results.get(project) || {}
+  if (data.event === 'progress') {
+    if (!execution.includes(data.execution) || !desktopStates.includes(data.desktop)) return
+    if (!current && (watchers.get(project)?.ready || !rows.has(project))) return
+    if (current) entry.state = 'ready'
+    last.execution = data.execution
+    last.desktop = data.desktop
+    last.time = Date.now()
+  } else if (listenerStates.includes(data.event)) {
+    entry.state = data.event
+    if (data.event === 'ready') {
+      entry.ready = true
+      entry.available = data.available
+    }
+  } else if (data.event !== 'notice') return
+  if (current) last.state = entry.state
+  results.set(project, last)
+  console.log(entry.label, data.message)
+  listenerStatus()
 }
 
 function selectedProjects(options) {
@@ -45,7 +73,7 @@ function selectedProjects(options) {
     try {
       const project = isAbsolute(path) && realpathSync(path)
       if (!project || project === parse(project).root) throw new Error('invalid path')
-      if (!selected.has(project)) selected.set(project, label)
+      if (!selected.has(project)) selected.set(project, index + 1)
     } catch {
       console.error(label, '目录无效，请填写可访问的绝对路径')
     }
@@ -65,38 +93,61 @@ function startWatcher(project, label, desktop) {
     cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
-  const entry = { child, label, desktop, ready: false }
+  const entry = { child, label, desktop, ready: false, state: 'waiting' }
   watchers.set(project, entry)
   child.stdout.setEncoding('utf8')
   createInterface({ input: child.stdout }).on('line', line => {
-    if (watchers.get(project) === entry) watcherMessage(entry, line)
+    watcherMessage(project, entry, line)
   })
   child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
   child.once('close', code => {
     if (watchers.get(project) === entry) {
       watchers.delete(project)
-      listenerStatus(lastResult === 5 ? 5 : 8)
+      const last = results.get(project) || {}
+      last.state = ['waiting', 'ready'].includes(entry.state) ? 'stopped' : entry.state
+      results.set(project, last)
     }
+    draining.delete(entry)
+    listenerStatus()
     if (code) console.error(entry.label, '自动续跑监听退出，请检查项目、交接规则和本机环境')
   })
 }
 
+/** Start only confirmed Linux desktop configurations and drain accepted tasks on shutdown. */
 export default async function turnGuard(input, options = {}) {
   const selected = selectedProjects(options)
-  const desktop = options?.pirtenDesktop !== true ? null : options.pirtenDesktopAuto === true ? '--show-thread' : '--desktop'
+  const desktop = options.pirtenDesktop !== true ? null : options.pirtenDesktopAuto === true ? '--show-thread' : '--desktop'
+  const mode = options.pirtenDesktopAuto === true ? 'auto' : 'draft'
+  const expected = JSON.stringify([mode, options.pirtenAutoProject?.trim?.()])
+  const blocked = process.platform === 'linux' && desktop && options.pirtenLinuxDesktopConfirmed !== expected
+  revision = options.pirtenRevision || 0
+  monitoring = selected.size > 0
+  rows = selected
+  if (!monitoring && options.pirtenAutoProject) {
+    rows = selectedProjects({ pirtenAutoEnabled: true, providers: ['pirten'], pirtenAutoProject: options.pirtenAutoProject })
+  }
   for (const [project, entry] of watchers) {
-    if (selected.has(project) && entry.desktop === desktop) {
-      entry.label = selected.get(project)
+    if (!blocked && selected.has(project) && entry.desktop === desktop) {
+      entry.label = '[magpie-turn-guard] 项目行 ' + selected.get(project)
     } else {
       watchers.delete(project)
+      draining.add(entry)
       entry.child.stdin.end()
     }
   }
-  for (const [project, label] of selected) {
-    if (!watchers.has(project)) startWatcher(project, label, desktop)
+  for (const [project, line] of selected) {
+    if (blocked) {
+      results.set(project, { ...results.get(project), state: 'confirm' })
+    } else if (!watchers.has(project)) {
+      startWatcher(project, '[magpie-turn-guard] 项目行 ' + line, desktop)
+    }
+  }
+  for (const key of results.keys()) {
+    if (!rows.has(key)) results.delete(key)
+    else if (!monitoring) results.get(key).state = 'stopped'
   }
   clearInterval(heartbeat)
-  if (selected.size) {
+  if (selected.size || draining.size) {
     heartbeat = setInterval(listenerStatus, 30000)
     heartbeat.unref()
   }

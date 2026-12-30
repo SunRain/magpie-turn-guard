@@ -334,7 +334,7 @@
           </svg>
         </div>
         <div class="callout callout-ok">
-          <strong>Pirten 自动续跑</strong> 在百轮守护中开启 Pirten 保护并选中 pirten，填写可信 Git 项目根目录绝对路径，每行一个，勾选自动续跑。需要 macOS 或 Linux、Python 3.9+ 和 Codex CLI。插件会在缺少规则时追加项目 AGENTS.md。新会话加载规则后，助手需在上限前写入 HANDOFF.md 并发出交接提示。默认启动独立 CLI 会话。macOS 可改用桌面新对话，默认预填草稿；再勾选「全自动」会由 CLI 执行并打开同一会话，无需手动发送。
+          <strong>Pirten 自动续跑</strong> 在百轮守护中开启 Pirten 保护并选中 pirten，填写可信 Git 项目根目录绝对路径，每行一个，勾选自动续跑。需要 Windows、macOS 或 Linux、Python 3.9+ 和 Codex CLI。插件会在缺少规则时追加项目 AGENTS.md。新会话加载规则后，助手需在上限前写入 HANDOFF.md 并发出交接提示。默认启动独立 CLI 会话。Linux 与 macOS 支持预填草稿。选择全自动时由 CLI 提交一次。Linux 需要明确确认项目与模式，桌面不可用时 CLI 仍会运行。执行结束后核对线程并请求打开。可在插件目录运行 <code>./ctl.sh pirten-auto --inspect --prompt-project</code> 查看记录，使用 <code>--reopen</code> 重新打开已有线程。实时接管尚待实机验收。
         </div>
       </section>
 

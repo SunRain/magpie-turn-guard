@@ -1,15 +1,21 @@
 import errno
+import json
 import os
+import runpy
 import subprocess
 import sys
-import json
-import runpy
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from pirten_desktop import show_thread
+from pirten_execution import launch
+from pirten_history import record_status
+from pirten_source import Candidate, completed_session
 
+
+SOURCE = Candidate('magpie', 'pirten/model', 'persistent', 'workspace-write', 'source', 'turn', Path('test.jsonl'))
 runner = runpy.run_path(str(Path(__file__).with_name("pirten-auto.py")))
 
 
@@ -38,30 +44,36 @@ class DesktopTests(unittest.TestCase):
                 add("event_msg", type="task_complete", turn_id="new",
                     last_agent_message="已到交接点，请新开会话，阅读 HANDOFF.md 继续执行")
                 path.write_text("\n".join(records) + "\n")
-                result = runner["completed_session"](path, project, 5.5)
-                self.assertEqual(result, ("magpie", "pirten/model", None if level == "unknown" else level))
+                result = completed_session(path, project, 5.5)
+                if level == 'unknown':
+                    self.assertIsNone(result)
+                else:
+                    assert result is not None
+                    self.assertEqual((result.provider, result.model, result.effort), ('magpie', 'pirten/model', level))
 
     def test_open_same_thread_once_without_resubmitting(self):
         thread_id = "12345678-1234-1234-1234-123456789abc"
-        for show, failure in ((False, None), (True, None), (True, OSError())):
-            with patch("subprocess.Popen") as spawn, patch("subprocess.run", side_effect=failure) as opener:
+        for show, outcome in ((False, None), (True, 'requested'), (True, 'failed')):
+            with patch('sys.platform', 'linux'), patch('subprocess.Popen') as spawn, \
+                    patch('pirten_execution.open_verified', return_value=outcome) as opener:
                 process = spawn.return_value.__enter__.return_value
                 process.wait.return_value = 0
                 process.stdout = [json.dumps({"type": kind, "thread_id": thread_id}) for kind in
                                   ("thread.started", "turn.started", "item.started", "turn.completed")]
-                runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", "persistent", managed=True, show=show)
+                update = Mock()
+                launch('codex', Path.cwd(), SOURCE, True, show, update)
                 command = spawn.call_args.args[0]
                 self.assertEqual(command[command.index("--effort") + 1], "persistent")
                 spawn.assert_called_once()
                 if show:
-                    opener.assert_called_once()
-                    self.assertEqual(opener.call_args.args[0][-1], "codex://threads/" + thread_id)
+                    opener.assert_called_once_with(Path.cwd(), 'magpie', thread_id)
+                    update.assert_called_with('completed', desktop=outcome)
                 else:
                     opener.assert_not_called()
 
     def test_invalid_thread_id_never_opens_url(self):
         with patch("subprocess.run") as opener:
-            runner["show_thread"]("new?prompt=unexpected")
+            show_thread("new?prompt=unexpected")
             opener.assert_not_called()
 
 
@@ -87,6 +99,7 @@ class WindowsCompatTests(unittest.TestCase):
                                   stderr=subprocess.PIPE) as proc:
                 try:
                     self.assertEqual(proc.wait(timeout=10), 1)
+                    assert proc.stdout is not None and proc.stderr is not None
                     self.assertIn("Git 项目", proc.stdout.read().decode("utf-8"))
                     self.assertNotIn(b"Fatal Python error", proc.stderr.read())
                 finally:
@@ -118,7 +131,7 @@ class WindowsCompatTests(unittest.TestCase):
             process = spawn.return_value.__enter__.return_value
             process.wait.return_value = 0
             process.stdout = [json.dumps({"type": "turn.completed"})]
-            runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", managed=True)
+            launch('codex', Path.cwd(), SOURCE, True, False, Mock())
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
 
 
@@ -141,7 +154,7 @@ class RecoveryTests(unittest.TestCase):
 
     def resume(self, wait=lambda seconds: False):
         runner['resume_once'](self.path, self.history(), self.current, self.project, 'codex',
-                              ('pirten', 'model', None), True, False, False, wait)
+                              SOURCE, True, False, False, wait, lambda: True)
 
     def test_start_failure_retries_once_and_records_success(self):
         with patch('subprocess.Popen') as spawn:
@@ -153,15 +166,15 @@ class RecoveryTests(unittest.TestCase):
             self.resume()
             self.resume()
             self.assertEqual(spawn.call_count, 2)
-            self.assertEqual(self.history()[self.digest], 'completed')
+            self.assertEqual(self.history()[self.digest]['execution'], 'completed')
 
     def test_bounded_retry_and_changed_file(self):
         with patch('subprocess.Popen', side_effect=OSError()) as spawn:
             self.resume()
             self.assertEqual(spawn.call_count, 2)
-            self.assertEqual(self.history()[self.digest], 'failed')
+            self.assertEqual(self.history()[self.digest]['execution'], 'failed')
             self.resume(lambda seconds: self.target.unlink())
-            self.assertEqual(spawn.call_count, 3)
+            self.assertEqual(spawn.call_count, 2)
 
     def test_no_replay_after_uncertain_execution_or_old_digest(self):
         with patch('subprocess.Popen') as spawn:
@@ -172,18 +185,19 @@ class RecoveryTests(unittest.TestCase):
             proc = spawn.return_value.__enter__.return_value
             proc.stdout = [json.dumps({'type': 'thread.started', 'thread_id': 'demo'})]
             proc.wait.return_value = 1
+            with self.assertRaises(SystemExit):
+                self.resume()
             self.resume()
-            self.resume()
-            self.assertEqual(self.history()[self.digest], 'uncertain')
+            self.assertEqual(self.history()[self.digest]['execution'], 'uncertain')
             spawn.assert_called_once()
 
     def test_atomic_failure_preserves_last_record(self):
         history = {}
-        runner['record_status'](self.path, history, self.digest, 'starting')
+        record_status(self.path, history, self.digest, 'starting')
         with patch('os.replace', side_effect=OSError()), self.assertRaises(OSError):
-            runner['record_status'](self.path, history, self.digest, 'completed')
+            record_status(self.path, history, self.digest, 'completed')
         self.assertEqual(history, self.history())
-        self.assertEqual(history[self.digest], 'starting')
+        self.assertEqual(history[self.digest]['execution'], 'starting')
         with patch('subprocess.Popen') as spawn:
             self.resume()
             spawn.assert_not_called()

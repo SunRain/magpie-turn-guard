@@ -386,6 +386,8 @@ code {
 #health-advice { margin: 14px 0; padding-left: 10px; border-left: 3px solid var(--level); }
 .health-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .health-footer button { margin-left: auto; }
+#pirten-confirm-row[hidden] { display: none; }
+#health-result { flex: 1 0 100%; line-height: 1.6; overflow-wrap: anywhere; }
 @media (max-width: 620px) {
   .health-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .health-footer button { margin-left: 0; }
