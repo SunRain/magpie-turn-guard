@@ -362,3 +362,39 @@ test('bounded digest retains early goal, latest correction, evidence and closing
   assert.ok(digest.length <= 2000)
   for (const term of ['original', 'correction', 'done', '</turn-guard-checkpoint>']) assert.ok(digest.includes(term), term)
 })
+
+test('named call_id-less function_call_output items do not block Responses folding and keep digest context', () => {
+  const synthetic = (name, text) => ({ type: 'function_call_output', id: `fco_${name}`, name, output: text })
+  const input = [
+    synthetic('create_thread', '<codex_delegation>initial task</codex_delegation>'),
+    ...history(4),
+    synthetic('send_message_to_thread', 'mid-session delegation steer'),
+    ...history(4),
+    synthetic('goal_objective', 'goal update alpha'),
+    ...history(4),
+    synthetic('browser_tabs', 'tab snapshot'),
+    ...history(14),
+  ]
+  const folded = onProvider({ prompt_cache_key: 'sub-thread', input }, foldContext)
+  assert.ok(folded && folded.input.length < input.length)
+  assert.equal(folded.input[0].name, 'create_thread')
+  const digestItem = folded.input.find(item => Array.isArray(item.content) && item.content[0]?.text?.includes('<turn-guard-checkpoint'))
+  assert.ok(digestItem)
+  const digest = digestItem.content[0].text
+  assert.match(digest, /## 客户端工具上下文\n\[send_message_to_thread\]/)
+  assert.match(digest, /\[send_message_to_thread\] mid-session delegation steer/)
+  assert.match(digest, /\[goal_objective\] goal update alpha/)
+})
+
+test('named context also folds by token budget and never pairs with a pending tool', () => {
+  const context = { type: 'function_call_output', name: 'browser_tabs', call_id: null, output: 'tab snapshot' }
+  const input = [{ role: 'assistant', content: 'x'.repeat(330000) }, context, ...history(2)]
+  const result = onProvider({ input }, { protocol: 'responses', provider: { id: 'openminds' },
+    options: { providers: ['openminds'], openMindsTokenBudget: 100000, logCompactions: false } })
+  assert.match(result.input[0].content[0].text, /客户端工具上下文\n\[browser_tabs\] tab snapshot/)
+  assert.equal(onProvider({ input: [call('a'), context, ...history(25)] }, foldContext), undefined)
+  for (const invalid of [{ name: undefined }, { name: ' ' }, { call_id: '' }, { call_id: 'orphan' },
+    { type: 'custom_tool_call_output' }]) {
+    assert.equal(onProvider({ input: [{ ...context, ...invalid }, ...history(25)] }, foldContext), undefined)
+  }
+})

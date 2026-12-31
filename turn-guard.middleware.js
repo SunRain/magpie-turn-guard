@@ -209,6 +209,12 @@ function isResponsesOutputItem(it) {
   return Boolean(it && typeof it === "object" && RESPONSES_OUTPUT_TYPES.has(it.type))
 }
 
+// Codex can insert named client context without a corresponding tool invocation.
+function isSyntheticOutput(item) {
+  return item.type === "function_call_output" && item.call_id == null &&
+    typeof item.name === "string" && item.name.trim() !== ""
+}
+
 function isResponsesCallItem(it) {
   return Boolean(it && typeof it === "object" && RESPONSES_CALL_TYPES.has(it.type))
 }
@@ -374,6 +380,7 @@ function summarizeToolOutput(rawOutput) {
 
 function buildResponsesDigest(foldedItems, meta, opts) {
   const userSteers = []
+  const clientContext = []
   const subagentReports = []
   const assistantCheckpoints = []
   const commandLogs = []
@@ -406,6 +413,12 @@ function buildResponsesDigest(foldedItems, meta, opts) {
         const author = typeof it.author === "string" ? it.author : "subagent"
         subagentReports.push(`[${author}] ${txt}`)
       }
+      continue
+    }
+
+    if (isSyntheticOutput(it)) {
+      const txt = extractPartsText(it.output, 1200)
+      if (txt) clientContext.push("[" + it.name.trim().replace(/\s+/g, " ").slice(0, 100) + "] " + txt)
       continue
     }
 
@@ -493,6 +506,9 @@ function buildResponsesDigest(foldedItems, meta, opts) {
     sections.push(`## 用户历史指令与中途纠偏（全部保留，共 ${userSteers.length} 条）\n` +
       userSteers.map((u, idx) => `${idx + 1}. ${u}`).join("\n"))
   }
+  if (clientContext.length > 0) {
+    sections.push("## 客户端工具上下文\n" + clientContext.join("\n"))
+  }
   if (touchedFiles.size > 0) {
     const fileLines = []
     touchedFiles.forEach((act, file) => {
@@ -530,6 +546,7 @@ function buildResponsesDigest(foldedItems, meta, opts) {
   const ending = sections[sections.length - 1]
   const groups = [
     ["用户目标与最近纠偏", userSteers, 4],
+    ["客户端工具上下文", clientContext, 2],
     ["目标及计划", [latestGoal, latestPlan].filter(Boolean), 2],
     ["近期变更", Array.from(touchedFiles.keys()).slice(-30), 1],
     ["进展及子任务", subagentReports.slice(-3).concat(assistantCheckpoints.slice(-5)), 2],
@@ -589,7 +606,8 @@ function safeTurnCuts(input, turns) {
     const item = input[index]
     const hosted = item && ((item.execution === "server" &&
       (item.type === "tool_search_call" || item.type === "tool_search_output")) ||
-      (item.type === "mcp_call" && item.call_id == null))
+      (item.type === "mcp_call" && item.call_id == null) ||
+      isSyntheticOutput(item))
     if (!hosted && isResponsesCallItem(item)) {
       const id = item.call_id
       if (typeof id !== "string" || !id.trim() || seen.has(id)) return []
