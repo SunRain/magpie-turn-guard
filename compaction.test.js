@@ -222,10 +222,10 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 78 turns/)
     assert.ok(!logged[0].includes("PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG"))
 
-    // At 92 turns -> CRITICAL warning, still zero mutation
-    assert.equal(onProvider({ input: history(92) }, logCtx), undefined)
+    // At 90 turns -> CRITICAL warning, still zero mutation
+    assert.equal(onProvider({ input: history(90) }, logCtx), undefined)
     assert.equal(logged.length, 2)
-    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 92 turns/)
+    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 90 turns/)
 
     // Reasoning encrypted_content should not false-trigger 180K token warning
     const encryptedBody = {
@@ -238,16 +238,42 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.equal(onProvider(encryptedBody, logCtx), undefined)
     assert.equal(logged.length, 2)
 
-    // Genuine >=180K token text -> triggers handoff warning
-    const hugeTextBody = {
+    // 760K ASCII characters should be estimated at ~190K tokens by both paths.
+    const largeTextBody = {
+      model: "pirten/demo",
       input: [
-        { role: "user", content: "x".repeat(600000) },
+        { role: "user", content: "x".repeat(760000) },
         { role: "assistant", content: "ok" },
       ],
     }
-    assert.equal(onProvider(hugeTextBody, logCtx), undefined)
+    assert.equal(onProvider(largeTextBody, logCtx), undefined)
     assert.equal(logged.length, 3)
-    assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point:/)
+    assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
+    assert.match(logged[2], /~190K tokens/)
+    assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 190)
+
+    // ~220K ASCII tokens -> CRITICAL
+    const criticalTextBody = {
+      input: [
+        { role: "user", content: "x".repeat(880000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(criticalTextBody, logCtx), undefined)
+    assert.equal(logged.length, 4)
+    assert.match(logged[3], /\[magpie-turn-guard\] pirten CRITICAL: 1 turns/)
+
+    // Non-ASCII text still counts about one token per character.
+    const cjkBody = {
+      input: [
+        { role: "user", content: "\u4e2d".repeat(190000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(cjkBody, logCtx), undefined)
+    assert.equal(logged.length, 5)
+    assert.match(logged[4], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
+    assert.ok(!logged[4].includes("CRITICAL"))
   } finally {
     console.log = origLog
   }
