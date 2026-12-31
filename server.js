@@ -33,11 +33,12 @@ function watcherMessage(entry, line) {
     listenerStatus()
     return
   }
-  if (/^PIRTEN_RESULT (9|1[0-5])$/.test(line)) {
+  if (/^PIRTEN_RESULT (9|1[0-6])$/.test(line)) {
     const code = Number(line.split(' ')[1])
     const notice = code === 9 ? 'Pirten 已达调用上限，正在应急续接'
       : code === 14 ? 'Pirten 触发 429 限流，正在退避自动重试'
       : code === 15 ? 'Pirten 持续 429 限流未恢复，已停止自动重试'
+      : code === 16 ? '上次 Pirten 续接有工具未返回，请核对原会话'
       : 'Pirten 已达调用上限，请在会话健康面板核对原因'
     console.log(entry.label, notice)
     listenerStatus(code, entry)

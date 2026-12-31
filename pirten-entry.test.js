@@ -178,6 +178,11 @@ test('health panel maps 429 retry and retry-exhausted result codes', () => {
   values['--guard-result'] = '15'
   render()
   assert.match(fields['health-result'].textContent, /持续 429 限流超限/)
+  values['--guard-result'] = '16'
+  render()
+  assert.match(fields['health-result'].textContent, /上次续接有工具未返回/)
+  assert.match(fields['health-listener'].textContent, /监听就绪 1 / 1/)
+  assert.equal(fields['health-resume'].dataset.review, 'true')
 })
 
 test('server publishes 429 retry and retrying-resume states into listener.css', async t => {

@@ -188,17 +188,19 @@ class Session:
         self.provider = None
         self.source = None
         self.turn = self.model = self.effort = None
-        self.started = self.finished = self.observed = 0
+        self.started = self.finished = self.observed = self.last_activity = 0
         self.calls = self.tokens = self.level = 0
         self.turns = self.user_messages = 0
         self.pending = {}
         self.requests = []
         self.request_count = 0
         self.inherited = self.from_handoff = self.retried = False
+        self.manual_input = False
         self.inherited_prompt = None
         self.unsafe = self.mixed = self.limited = self.confirmed = self.rate_limited = False
         self.failed = self.stopped = self.limit_event = self.rate_limit_event = False
         self.active = False
+        self.succeeded = False
         self.complete = False
         self.session_id = ''
 
@@ -237,9 +239,10 @@ class Session:
         category = record.get('type')
         if category == 'event_msg' and kind == 'task_started':
             self.turn = data.get('turn_id')
-            self.started = timestamp(record)
+            self.started = self.last_activity = timestamp(record)
             self.turns += 1
             self.active = bool(self.turn)
+            self.succeeded = False
             self.finished = 0
             self.model = self.effort = None
             self.limited = self.confirmed = self.rate_limited = False
@@ -252,6 +255,10 @@ class Session:
             if category == 'event_msg' and kind == 'turn_aborted':
                 self.limited = self.confirmed = self.rate_limited = False
             return
+        # Desktop settings can be appended hours after exec has stopped.
+        if record.get('timestamp') and (category == 'response_item' or (
+                category == 'event_msg' and kind in ('token_count', 'item_completed', 'error'))):
+            self.last_activity = timestamp(record)
         if category == 'turn_context':
             if self.turn != data.get('turn_id'):
                 return
@@ -302,8 +309,9 @@ class Session:
                 self.rate_limited = bool(self.model and not self.limited and (
                                     rate_limit_error(data.get('error')) or
                                     (self.rate_limit_event and not data.get('error') and not message)))
-                self.confirmed = bool(self.model and not data.get('error') and not self.failed and
-                                      all(word in message for word in ('HANDOFF.md', '新开', '交接点', '继续执行')))
+                self.succeeded = bool(self.model and not data.get('error') and not self.failed and message)
+                self.confirmed = self.succeeded and all(
+                    word in message for word in ('HANDOFF.md', '新开', '交接点', '继续执行'))
 
     def user_message(self, content):
         if isinstance(content, str):
@@ -342,6 +350,7 @@ class Session:
         if len(parts) != len(content):
             self.unsafe = True
             return
+        self.manual_input = True
         self.add_request(text)
 
     def add_request(self, text):
@@ -421,29 +430,58 @@ def changed_sessions(root, project, cache, since):
     return found
 
 
-def reconcile_starting(state_path, history, recent, now):
-    """Release a startup marker left by a dead watcher, while preserving live work."""
-    if not any(status == "starting" for status in history.values()):
-        return False
+def running_path(state_path):
+    return state_path.with_suffix('.running.json')
+
+
+def starting_thread(state_path, digest, recent, started):
+    path = running_path(state_path)
     try:
-        age = now - state_path.stat().st_mtime
-    except OSError:
-        age = STARTING_STALE_SECONDS
-    if age < STARTING_STALE_SECONDS or any(session.active for session in recent):
-        return False
-    changed = False
-    for digest, status in list(history.items()):
-        if status == "starting":
-            record_status(state_path, history, digest, "uncertain")
-            changed = True
-    return changed
+        if path.is_symlink() or path.stat().st_size > 512:
+            return None
+        saved = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or saved.get('digest') != digest or not valid_thread_id(saved.get('thread_id')):
+        return None
+    matches = [s for s in recent if s.session_id == saved['thread_id'] and s.source == 'exec'
+               and s.complete and s.model and (s.from_handoff or s.inherited) and s.started >= started - 1
+               and not (s.unsafe or s.stopped or s.mixed or s.manual_input)]
+    if len(matches) != 1:
+        return None
+    child = matches[0]
+    if any(s is not child and (s.started >= child.started or s.finished >= child.started
+                               or s.active and s.observed >= child.started) for s in recent):
+        return None
+    return child
 
 
-def active_thread(recent, state_mtime):
-    candidates = [session for session in recent
-                  if session.active and session.model and valid_thread_id(session.session_id)
-                  and session.observed >= state_mtime]
-    return max(candidates, key=lambda session: (session.observed, session.started), default=None)
+def reconcile_starting(state_path, history, recent, now, show=False):
+    """Only the lock owner can reconcile work left behind by a previous watcher."""
+    pending = [digest for digest, status in history.items() if status == 'starting']
+    if not pending:
+        return None
+    started = state_path.stat().st_mtime
+    child = starting_thread(state_path, pending[0], recent, started) if len(pending) == 1 else None
+    if child and (child.succeeded or child.limited) and not child.pending and unchanged(child):
+        record_status(state_path, history, pending[0], 'completed')
+        if child.limited:
+            return child
+        if show:
+            show_thread(child.session_id)
+        print('已核对上次交接，续跑结束。', flush=True)
+        return child
+    if now - started < STARTING_STALE_SECONDS or any(
+            s.active and now - s.last_activity < STARTING_STALE_SECONDS for s in recent):
+        return None
+    for digest in pending:
+        record_status(state_path, history, digest, 'uncertain')
+    if any(s.source == 'exec' and (s.inherited or s.from_handoff) and s.pending
+           and s.started >= started - 1 for s in recent):
+        print('PIRTEN_RESULT 16', flush=True)
+    else:
+        print('上次交接长时间没有进展，执行结果待核对。', flush=True)
+    return None
 
 
 def notify(level):
@@ -552,11 +590,9 @@ class LaunchUncertain(SystemExit):
 
 def should_show_thread(event):
     kind = event.get("type")
-    if kind == "turn.completed":
-        return True
     if kind in ("item.started", "item.completed"):
         item = event.get("item")
-        return isinstance(item, dict) and item.get("type") not in ("error", "user_message")
+        return isinstance(item, dict) and item.get("type") not in (None, "error", "user_message")
     return False
 
 
@@ -595,7 +631,7 @@ def drain_stderr(stream, mirror=False, limit=8192):
 
 
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None,
-           resume_thread=None):
+           resume_thread=None, already_opened=False, on_thread=None):
     if resume_thread is not None and not valid_thread_id(resume_thread):
         raise ValueError("invalid thread_id")
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
@@ -632,24 +668,26 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         last_error = None
         turn_failed_error = None
         thread_id = resume_thread
-        opened = False
-        show_on_finish = show
+        opened = already_opened
+        show_progress = show and not opened
         for line in process.stdout:
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
             etype = event.get("type")
-            if etype == "thread.started" and not thread_id:
-                thread_id = event.get("thread_id")
-                print("新会话", thread_id, flush=True)
-            if etype in ("turn.started", "turn.failed", "turn.completed"):
+            if etype == "thread.started":
+                if not thread_id:
+                    thread_id = event.get("thread_id")
+                    print("新会话", thread_id, flush=True)
+                if on_thread and valid_thread_id(thread_id) and event.get("thread_id") == thread_id:
+                    on_thread(thread_id)
+            progress_item = should_show_thread(event)
+            if etype in ("turn.started", "turn.failed", "turn.completed") or progress_item:
                 saw_turn_started = True
-            elif etype in ("item.started", "item.completed") and should_show_thread(event):
-                saw_turn_started = True
-            if show and thread_id and should_show_thread(event):
-                show = False
-                opened = show_thread(thread_id) or opened
+            if show_progress and thread_id and progress_item:
+                show_progress = False
+                opened = show_thread(thread_id)
             if etype == "item.completed":
                 item = event.get("item", {})
                 if not managed and item.get("type") == "agent_message":
@@ -668,8 +706,6 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         if stderr_thread is not None:
             stderr_thread.join(timeout=2)
         stderr_text = "".join(list(stderr_chunks))
-        if show_on_finish and thread_id:
-            opened = show_thread(thread_id) or opened
         final_error = turn_failed_error if turn_failed_error is not None else last_error
         if limited and not completed:
             raise SessionLimit()
@@ -683,6 +719,9 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         if code or not completed:
             raise LaunchUncertain("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。",
                                   thread_id=thread_id, opened=opened, non_transient=non_transient_error(final_error))
+        # The desktop may have been unable to load the thread while exec held its writer lock.
+        if show and thread_id:
+            show_thread(thread_id)
 
 
 def watch_stdin():
@@ -761,6 +800,11 @@ def record_status(path, history, digest, status):
     if len(updated) > 128:
         del updated[next(iter(updated))]
     write_json_atomic(path, updated)
+    if status == 'starting' or history.get(digest) == 'starting':
+        try:
+            running_path(path).unlink(missing_ok=True)
+        except OSError:
+            print('无法清理续接会话标记。', flush=True)
     history.clear()
     history.update(updated)
 
@@ -1204,9 +1248,15 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
     retry_file = retry_path or default_retry_path(path)
     entry_kind = retry["kind"] if retry else (kind or ("limit" if recovery else "handoff"))
     resume_thread = retry.get("thread_id") if retry else None
-    launch_show = show and not (retry and retry.get("opened"))
     locked_fallback_used = False
     launch_failures = 0
+
+    def remember_thread(thread_id):
+        try:
+            write_json_atomic(running_path(path), {'digest': digest, 'thread_id': thread_id})
+        except OSError:
+            print('无法保存续接会话标记，CLI 仍在运行。', flush=True)
+
     while True:
         if retry_file.exists():
             clear_retry(retry_file)
@@ -1215,10 +1265,12 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
             if desktop:
                 open_desktop(project, candidate[1])
             elif resume_thread:
-                launch(binary, project, *candidate, managed=managed, show=launch_show,
-                       recovery=RETRY_PROMPT, resume_thread=resume_thread)
+                launch(binary, project, *candidate, managed=managed, show=show,
+                       recovery=RETRY_PROMPT, resume_thread=resume_thread, already_opened=retry["opened"],
+                       on_thread=remember_thread)
             else:
-                launch(binary, project, *candidate, managed=managed, show=launch_show, recovery=recovery)
+                launch(binary, project, *candidate, managed=managed, show=show, recovery=recovery,
+                       on_thread=remember_thread)
         except SessionLimit:
             record_status(path, history, digest, "completed")
             print("续接会话到限，正在自动核对下一次交接。", flush=True)
@@ -1253,7 +1305,6 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
             recovery = first
             if third is not None:
                 session = third
-            launch_show = show
             print("原续接会话正被桌面端占用，正在新建 Codex 会话继续重试。", flush=True)
             continue
         except LaunchFailed:
@@ -1532,22 +1583,15 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
         except (OSError, UnicodeError):
             previous = None
         cache = {}
-        try:
-            state_mtime = state_path.stat().st_mtime
-        except OSError:
-            state_mtime = since
-        bootstrap = changed_sessions(sessions, project, cache, max(0, state_mtime - 3600))
-        if reconcile_starting(state_path, history, bootstrap, since):
-            print("上次交接监听已停止，已解除过期 starting 状态。", flush=True)
-        if show and any(status in ("starting", "uncertain") for status in history.values()):
-            live = active_thread(bootstrap, state_mtime)
-            if live is not None:
-                show_thread(live.session_id)
-                print("已重新打开仍在运行的交接会话。", flush=True)
+        recovered = None
+        had_starting = 'starting' in history.values()
+        if had_starting:
+            bootstrap = changed_sessions(sessions, project, cache, since - MAX_RETRY_WINDOW)
+            recovered = reconcile_starting(state_path, history, bootstrap, since, show)
         if pending_retry is None and not desktop and sessions.is_dir():
             pending_retry = recover_legacy_rate_limit_retry(
                 state_path, retry_path, history, sessions, project, target, since)
-        if any(status in ("starting", "uncertain") for status in history.values()):
+        if not had_starting and 'uncertain' in history.values():
             print("存在结果待核对的交接，请在 Codex 检查历史会话。", flush=True)
         reported = None
         print('已开始监听 Pirten 交接。' if managed else '等待本项目下一次 Pirten 交接，Ctrl+C 取消。', flush=True)
@@ -1566,10 +1610,14 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
         while not disconnected(2):
             now = time.time()
             scan_since = max(since - 3600, now - 3600)
+            if recovered or 'starting' in history.values():
+                scan_since = min(scan_since, since - MAX_RETRY_WINDOW)
             if pending_retry is not None:
                 scan_since = min(scan_since, max(pending_retry["guard_since"], now - MAX_RETRY_WINDOW - 3600))
             # Reconstruct recent sessions on reload, but never start work from old errors.
             recent = changed_sessions(sessions, project, cache, scan_since)
+            if 'starting' in history.values():
+                recovered = reconcile_starting(state_path, history, recent, now, show)
             relevant = [s for s in recent if s.complete and s.model and s.observed]
             if relevant:
                 latest = max(relevant, key=lambda s: s.observed)
@@ -1607,9 +1655,11 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     return
                 continue
             fresh = current and current[0] >= since and (not previous or previous[1] != current[1])
-            candidates = [s for s in recent if fresh and s.candidate(current[0])]
-            limits = [s for s in recent if s.complete and s.limited and s.finished >= since
+            candidates = [s for s in recent if current and (fresh or s is recovered) and s.candidate(current[0])]
+            limits = [s for s in recent if s.complete and s.limited and (s.finished >= since or s is recovered)
                       and recovery_id(s) not in history]
+            if recovered and (not limits or now - recovered.finished >= 5):
+                recovered = None
             if not candidates and not limits:
                 if fresh and time.time() - current[0] > 300:
                     previous = current

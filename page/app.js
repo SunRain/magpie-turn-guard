@@ -644,8 +644,9 @@ function renderHealth() {
     "记录损坏或无法读取", "正在启动或续跑", "未匹配完成事件", "监听退出，请检查项目和运行环境",
     "已到限，正在应急续接", "已到限，工具尚未返回，请核对执行结果", "已到限，任务范围需人工确认",
     "存在多个会话或已有新任务，请核对进度", "已到限，草稿模式请手动核对任务",
-    "触发 429 限流，正在退避自动重试", "持续 429 限流超限，已停止自动重试，请稍后核对"]
-  field("resume").dataset.review = String([4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15].includes(read("result")))
+    "触发 429 限流，正在退避自动重试", "持续 429 限流超限，已停止自动重试，请稍后核对",
+    "上次续接有工具未返回，请核对原会话"]
+  field("resume").dataset.review = String([4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(read("result")))
   field("result").textContent = (read("lastLine") > 0 ? "项目第 " + read("lastLine") + " 行 · " : "") + (results[read("result")] || results[0]) +
     (read("resultTime") > 0 ? " · " + new Date(read("resultTime")).toLocaleTimeString() : "")
 }

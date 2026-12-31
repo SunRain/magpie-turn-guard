@@ -8,7 +8,7 @@ import runpy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 runner = runpy.run_path(str(Path(__file__).with_name("pirten-auto.py")))
@@ -42,7 +42,7 @@ class DesktopTests(unittest.TestCase):
                 result = runner["completed_session"](path, project, 5.5)
                 self.assertEqual(result, ("magpie", "pirten/model", None if level == "unknown" else level))
 
-    def test_open_same_thread_once_without_resubmitting(self):
+    def test_open_completed_thread_after_exit_without_resubmitting(self):
         thread_id = "12345678-1234-1234-1234-123456789abc"
         for show, failure in ((False, None), (True, None), (True, OSError())):
             with patch("subprocess.Popen") as spawn, patch("subprocess.run", side_effect=failure) as opener:
@@ -55,11 +55,27 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(command[command.index("--effort") + 1], "persistent")
                 spawn.assert_called_once()
                 if show:
-                    self.assertEqual(opener.call_count, 2)
-                    self.assertTrue(all(call.args[0][-1] == "codex://threads/" + thread_id
-                                         for call in opener.call_args_list))
+                    opener.assert_called_once()
+                    self.assertEqual(opener.call_args.args[0][-1], "codex://threads/" + thread_id)
                 else:
                     opener.assert_not_called()
+
+    def test_reopen_after_writer_exits_even_if_desktop_was_opened_earlier(self):
+        thread_id = "12345678-1234-1234-1234-123456789abc"
+        for already_opened in (False, True):
+            with self.subTest(already_opened=already_opened), patch('subprocess.Popen') as spawn:
+                process = spawn.return_value.__enter__.return_value
+                process.stdout = [json.dumps({'type': 'item.started', 'item': {'type': 'command_execution'}}),
+                                  json.dumps({'type': 'turn.completed'})]
+                process.wait.return_value = 0
+                events = Mock()
+                events.attach_mock(process.wait, 'exit')
+                with patch.dict(runner['launch'].__globals__, show_thread=events.show):
+                    runner['launch']('codex', '/tmp/demo', 'magpie', 'pirten/demo', managed=True,
+                                     show=True, resume_thread=thread_id, already_opened=already_opened)
+                early = [] if already_opened else [call.show(thread_id)]
+                self.assertEqual(events.mock_calls, early + [call.exit(), call.show(thread_id)])
+                spawn.assert_called_once()
 
     def test_invalid_thread_id_never_opens_url(self):
         with patch("subprocess.run") as opener:
@@ -199,22 +215,23 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.path.read_text(), data)
 
     def test_reconcile_starting_releases_stale_marker_without_live_session(self):
-        import os
         history = {self.digest: 'starting'}
-        old = 100.0
-        with patch('time.time', return_value=old + runner['STARTING_STALE_SECONDS'] + 1), \
-                patch.object(Path, 'stat') as stat:
-            stat.return_value.st_mtime = old
-            changed = runner['reconcile_starting'](self.path, history, [], old + runner['STARTING_STALE_SECONDS'] + 1)
-        self.assertTrue(changed)
-        self.assertEqual(history[self.digest], 'uncertain')
+        runner['write_json_atomic'](self.path, history)
+        cutoff = self.path.stat().st_mtime + runner['STARTING_STALE_SECONDS']
+        runner['reconcile_starting'](self.path, history, [], cutoff - 1)
+        self.assertEqual(self.history()[self.digest], 'starting')
+        runner['reconcile_starting'](self.path, history, [], cutoff + 1)
+        self.assertEqual(self.history()[self.digest], 'uncertain')
 
     def test_reconcile_starting_preserves_live_session(self):
         history = {self.digest: 'starting'}
-        live = Mock(active=True)
-        self.assertFalse(runner['reconcile_starting'](self.path, history, [live],
-                                                      runner['STARTING_STALE_SECONDS'] + 1000))
-        self.assertEqual(history[self.digest], 'starting')
+        runner['write_json_atomic'](self.path, history)
+        now = self.path.stat().st_mtime + runner['STARTING_STALE_SECONDS'] + 60
+        live = Mock(active=True, last_activity=now - 1)
+        runner['reconcile_starting'](self.path, history, [live], now)
+        self.assertEqual(self.history()[self.digest], 'starting')
+
+
 class LimitRecoveryTests(unittest.TestCase):
     def setUp(self):
         import time
@@ -385,6 +402,77 @@ class RateLimitRetryTests(unittest.TestCase):
         key = hashlib.sha256(os.fsencode(self.project)).hexdigest()
         return self.state_dir / (key + '.json'), self.state_dir / (key + '.retry.json')
 
+    def interrupted_watch(self, outcome):
+        source = runner['Session'](self.source_file, self.project)
+        source.read()
+        digest = runner['recovery_id'](source)
+        prompt = source.recovery()[1]
+        state, _ = self.state_paths()
+        self.state_dir.mkdir(exist_ok=True)
+        runner['record_status'](state, {}, digest, 'starting')
+        os.utime(state, (self.now, self.now))
+        runner['write_json_atomic'](runner['running_path'](state), {'digest': digest, 'thread_id': self.thread_id})
+        records = [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='child'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='child'),
+            self.make_record(self.now, 'response_item', type='message', role='user', content=prompt),
+            self.make_record(self.now + 1, 'event_msg', type='token_count'),
+        ]
+        if outcome == 'pending':
+            records.extend([
+                self.make_record(self.now + 2, 'response_item', type='function_call', name='wait', call_id='pending'),
+                self.make_record(self.now + 999, 'event_msg', type='thread_settings_applied'),
+            ])
+        else:
+            if outcome == 'manual':
+                records.append(self.make_record(self.now + 2, 'response_item', type='message', role='user',
+                                                content='接下来先检查其他修改'))
+            payload = {'last_agent_message': '任务完成'} if outcome == 'success' else {
+                'error': {'message': 'Pirten 当前会话已达 100 轮上限'}}
+            records.append(self.make_record(self.now + 3, 'event_msg', type='task_complete', turn_id='child', **payload))
+        self.write_jsonl(self.child_path(), records, mtime=self.now + 1000)
+        return state, digest
+
+    def restart_watcher(self, now):
+        launch = Mock()
+        show = Mock()
+        polls = iter([False, False, True])
+        with patch.dict(runner['watch'].__globals__, launch=launch, show_thread=show,
+                        watch_stdin=lambda: lambda timeout: next(polls) if timeout else False), \
+                patch('shutil.which', return_value=None), patch('time.time', return_value=now):
+            runner['watch'](self.project, self.root, 'mock', managed=True, show=True)
+        return launch, show
+
+    def test_restart_matches_completed_thread_without_relaunching(self):
+        state, digest = self.interrupted_watch('success')
+        launch, show = self.restart_watcher(self.now + 1000)
+        launch.assert_not_called()
+        show.assert_called_once_with(self.thread_id)
+        self.assertEqual(json.loads(state.read_text())[digest], 'completed')
+        self.assertFalse(runner['running_path'](state).exists())
+
+    def test_restart_chains_exact_registered_limit_once(self):
+        state, digest = self.interrupted_watch('limit')
+        launch, show = self.restart_watcher(self.now + 1000)
+        show.assert_not_called()
+        launch.assert_called_once()
+        self.assertIn('继续验证手机页面', launch.call_args.kwargs['recovery'])
+        self.assertEqual(json.loads(state.read_text())[digest], 'completed')
+        self.restart_watcher(self.now + 1010)[0].assert_not_called()
+
+    def test_restart_ignores_desktop_metadata_and_manual_takeover(self):
+        for outcome in ('pending', 'manual'):
+            with self.subTest(outcome=outcome):
+                state, digest = self.interrupted_watch(outcome)
+                with patch('builtins.print') as report:
+                    launch, show = self.restart_watcher(self.now + 1000)
+                self.assertEqual(call('PIRTEN_RESULT 16', flush=True) in report.call_args_list, outcome == 'pending')
+                launch.assert_not_called()
+                show.assert_not_called()
+                self.assertEqual(json.loads(state.read_text())[digest], 'uncertain')
+
     def test_rate_limit_error_classification(self):
         classify = runner['rate_limit_error']
         for positive in (
@@ -502,7 +590,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_called_with(self.thread_id)
+            scope['show_thread'].assert_not_called()
 
         self.assertEqual(len(calls), 2)
         self.assertNotIn('resume', calls[0][0])
@@ -516,7 +604,7 @@ class RateLimitRetryTests(unittest.TestCase):
         self.assertEqual(list(history.values()), ['retrying'])
         self.assertEqual(retry_data['attempts'], 2)
         self.assertEqual(retry_data['thread_id'], self.thread_id)
-        self.assertTrue(retry_data['opened'])
+        self.assertFalse(retry_data['opened'])
         self.assertNotIn('继续验证手机页面', retry_path.read_text(encoding='utf-8'))
         self.assertGreaterEqual(retry_data['next_retry_at'] - (self.now + 16), 30)
 
@@ -541,7 +629,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            self.assertLessEqual(scope['show_thread'].call_count, 1)
+            scope['show_thread'].assert_called_once_with(self.thread_id)
 
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[2][0][-2:], [self.thread_id, '-'])
@@ -987,7 +1075,8 @@ class RateLimitRetryTests(unittest.TestCase):
         launch.assert_called_once()
         self.assertEqual(launch.call_args.kwargs['resume_thread'], self.thread_id)
         self.assertEqual(launch.call_args.kwargs['recovery'], runner['RETRY_PROMPT'])
-        self.assertFalse(launch.call_args.kwargs['show'])
+        self.assertTrue(launch.call_args.kwargs['show'])
+        self.assertTrue(launch.call_args.kwargs['already_opened'])
         self.assertEqual(launch.call_args.args[4], 'persistent')
         self.assertFalse(retry_path.exists())
         self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))[digest], 'completed')
@@ -1136,8 +1225,8 @@ class RateLimitRetryTests(unittest.TestCase):
             with self.assertRaises(runner['RateLimit']) as raised:
                 runner['launch']('codex', self.project, 'magpie', 'pirten/demo', 'high', managed=True, show=True)
             self.assertEqual(raised.exception.thread_id, self.thread_id)
-            self.assertTrue(raised.exception.opened)
-            self.assertEqual(opener.call_count, 1)
+            self.assertFalse(raised.exception.opened)
+            opener.assert_not_called()
 
         # Non-managed show=True still prints agent_message even on the item that triggers show_thread.
         printed = []
@@ -1274,7 +1363,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_called_with(self.thread_id_2)
+            scope['show_thread'].assert_not_called()
 
         self.assertEqual(len(calls), 2)
         self.assertIn('resume', calls[0][0])
@@ -1285,7 +1374,7 @@ class RateLimitRetryTests(unittest.TestCase):
         retry_data = json.loads(retry_path.read_text(encoding='utf-8'))
         self.assertEqual(retry_data['thread_id'], self.thread_id_2)
         self.assertEqual(retry_data['attempts'], 2)
-        self.assertTrue(retry_data['opened'])
+        self.assertFalse(retry_data['opened'])
         self.assertEqual([e['id'] for e in retry_data['abandoned_threads']], [self.thread_id])
 
         # Restart watcher: T1 stays excluded because unchanged; resumes T2 and succeeds.
@@ -1306,7 +1395,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            self.assertLessEqual(scope['show_thread'].call_count, 1)
+            self.assertEqual(scope['show_thread'].call_args_list, [call(self.thread_id_2), call(self.thread_id_2)])
 
         self.assertEqual(len(calls), 3)
         self.assertIn('resume', calls[2][0])
