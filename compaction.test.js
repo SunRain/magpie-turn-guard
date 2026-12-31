@@ -222,10 +222,10 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 78 turns/)
     assert.ok(!logged[0].includes("PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG"))
 
-    // At 92 turns -> CRITICAL warning, still zero mutation
-    assert.equal(onProvider({ input: history(92) }, logCtx), undefined)
+    // At 90 turns -> CRITICAL warning, still zero mutation
+    assert.equal(onProvider({ input: history(90) }, logCtx), undefined)
     assert.equal(logged.length, 2)
-    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 92 turns/)
+    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 90 turns/)
 
     // Reasoning encrypted_content should not false-trigger 180K token warning
     const encryptedBody = {
@@ -238,16 +238,42 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.equal(onProvider(encryptedBody, logCtx), undefined)
     assert.equal(logged.length, 2)
 
-    // Genuine >=180K token text -> triggers handoff warning
-    const hugeTextBody = {
+    // 760K ASCII characters should be estimated at ~190K tokens by both paths.
+    const largeTextBody = {
+      model: "pirten/demo",
       input: [
-        { role: "user", content: "x".repeat(600000) },
+        { role: "user", content: "x".repeat(760000) },
         { role: "assistant", content: "ok" },
       ],
     }
-    assert.equal(onProvider(hugeTextBody, logCtx), undefined)
+    assert.equal(onProvider(largeTextBody, logCtx), undefined)
     assert.equal(logged.length, 3)
-    assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point:/)
+    assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
+    assert.match(logged[2], /~190K tokens/)
+    assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 190)
+
+    // ~220K ASCII tokens -> CRITICAL
+    const criticalTextBody = {
+      input: [
+        { role: "user", content: "x".repeat(880000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(criticalTextBody, logCtx), undefined)
+    assert.equal(logged.length, 4)
+    assert.match(logged[3], /\[magpie-turn-guard\] pirten CRITICAL: 1 turns/)
+
+    // Non-ASCII text still counts about one token per character.
+    const cjkBody = {
+      input: [
+        { role: "user", content: "\u4e2d".repeat(190000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(cjkBody, logCtx), undefined)
+    assert.equal(logged.length, 5)
+    assert.match(logged[4], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
+    assert.ok(!logged[4].includes("CRITICAL"))
   } finally {
     console.log = origLog
   }
@@ -335,4 +361,40 @@ test('bounded digest retains early goal, latest correction, evidence and closing
   const digest = folded.input[1].content[0].text
   assert.ok(digest.length <= 2000)
   for (const term of ['original', 'correction', 'done', '</turn-guard-checkpoint>']) assert.ok(digest.includes(term), term)
+})
+
+test('named call_id-less function_call_output items do not block Responses folding and keep digest context', () => {
+  const synthetic = (name, text) => ({ type: 'function_call_output', id: `fco_${name}`, name, output: text })
+  const input = [
+    synthetic('create_thread', '<codex_delegation>initial task</codex_delegation>'),
+    ...history(4),
+    synthetic('send_message_to_thread', 'mid-session delegation steer'),
+    ...history(4),
+    synthetic('goal_objective', 'goal update alpha'),
+    ...history(4),
+    synthetic('browser_tabs', 'tab snapshot'),
+    ...history(14),
+  ]
+  const folded = onProvider({ prompt_cache_key: 'sub-thread', input }, foldContext)
+  assert.ok(folded && folded.input.length < input.length)
+  assert.equal(folded.input[0].name, 'create_thread')
+  const digestItem = folded.input.find(item => Array.isArray(item.content) && item.content[0]?.text?.includes('<turn-guard-checkpoint'))
+  assert.ok(digestItem)
+  const digest = digestItem.content[0].text
+  assert.match(digest, /## 客户端工具上下文\n\[send_message_to_thread\]/)
+  assert.match(digest, /\[send_message_to_thread\] mid-session delegation steer/)
+  assert.match(digest, /\[goal_objective\] goal update alpha/)
+})
+
+test('named context also folds by token budget and never pairs with a pending tool', () => {
+  const context = { type: 'function_call_output', name: 'browser_tabs', call_id: null, output: 'tab snapshot' }
+  const input = [{ role: 'assistant', content: 'x'.repeat(330000) }, context, ...history(2)]
+  const result = onProvider({ input }, { protocol: 'responses', provider: { id: 'openminds' },
+    options: { providers: ['openminds'], openMindsTokenBudget: 100000, logCompactions: false } })
+  assert.match(result.input[0].content[0].text, /客户端工具上下文\n\[browser_tabs\] tab snapshot/)
+  assert.equal(onProvider({ input: [call('a'), context, ...history(25)] }, foldContext), undefined)
+  for (const invalid of [{ name: undefined }, { name: ' ' }, { call_id: '' }, { call_id: 'orphan' },
+    { type: 'custom_tool_call_output' }]) {
+    assert.equal(onProvider({ input: [{ ...context, ...invalid }, ...history(25)] }, foldContext), undefined)
+  }
 })

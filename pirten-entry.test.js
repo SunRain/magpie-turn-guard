@@ -157,7 +157,7 @@ test('health thresholds use the most urgent signal', () => {
   }
 })
 
-test('health panel maps 429 retry and retry-exhausted result codes', () => {
+test('health panel reports 429 retries, exhaustion and pending tools independently of listener readiness', () => {
   const fields = {}
   for (const id of ['health-local', 'health-heading', 'health-time', 'health-turns', 'health-tokens',
     'health-calls', 'health-pending', 'health-advice', 'health-listener', 'health-result', 'health-resume',
@@ -181,7 +181,7 @@ test('health panel maps 429 retry and retry-exhausted result codes', () => {
   values['--guard-result'] = '16'
   render()
   assert.match(fields['health-result'].textContent, /上次续接有工具未返回/)
-  assert.match(fields['health-listener'].textContent, /监听就绪 1 / 1/)
+  assert.equal(fields['health-listener'].textContent, '监听就绪 1 / 1')
   assert.equal(fields['health-resume'].dataset.review, 'true')
 })
 

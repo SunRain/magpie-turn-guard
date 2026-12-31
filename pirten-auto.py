@@ -30,6 +30,7 @@ BACKOFF_SECONDS = (15, 30, 60, 120, 300, 600, 900)
 MAX_RETRY_WINDOW = 26 * 3600
 MAX_LOCK_FALLBACKS = 4
 STARTING_STALE_SECONDS = 15 * 60
+CLI_EXIT_GRACE_SECONDS = 30
 
 
 def use_utf8_stdio():
@@ -48,6 +49,40 @@ def route(provider, model):
     if not isinstance(model, str) or not re.fullmatch(r"(?:pirten/)?[A-Za-z0-9_.-]+", model):
         return False
     return provider == "pirten" or (provider == "magpie" and model.startswith("pirten/"))
+
+
+def confirms_handoff(message):
+    if not isinstance(message, str) or 'HANDOFF.md' not in message:
+        return False
+    if re.search(r'(?m)^[ \t]*(?:[-*] +)?持续任务[：:][ \t]*HANDOFF[ \t]*(?:[｜|]|\r?$)', message):
+        return True
+    if all(word in message for word in ('新开', '交接点', '继续执行')):
+        return True
+    # Require an explicit invitation, so a mention of a future handoff is insufficient.
+    return bool(re.search(r'请(?:新开(?:一个)?会话|在新会话中?)[^。！？]{0,100}?'
+                          r'(?:阅读|读取)\s*\x60?HANDOFF\.md\x60?[\s，,]*(?:继续执行|接续)', message))
+
+
+def iteration_number(line):
+    # Carry only a version number into the new prompt, never free-form instructions.
+    match = (re.search(r'下一?版\s*[为是:：]?\s*[#第]?\s*([0-9]{1,6})(?![0-9])', line)
+             or re.search(r'第\s*([0-9]{1,6})\s*版', line)
+             or re.search(r'(?:本版|当前版|迭代|iteration)\s*#?\s*([0-9]{1,6})(?![0-9])', line, re.I)
+             or re.match(r'^\s*#\s+([0-9]{1,6})\s*[·・:：—]', line))
+    return match[1] if match else None
+
+
+def opening_iteration(text):
+    for line in text.splitlines():
+        opening = re.match(r'^\s*(?:[-*]\s*)?(?:\*\*|__)?下一场开场白(?:\*\*|__)?\s*[:：](.+)', line)
+        if opening:
+            return iteration_number(opening[1])
+
+
+def handoff_prompt(document, reply_iteration=None):
+    heading = next((line for line in document.splitlines() if line.lstrip().startswith('# ')), '')
+    number = opening_iteration(document) or reply_iteration or iteration_number(heading)
+    return f'本次交接为第 {number} 版迭代。' + PROMPT if number else PROMPT
 
 
 def same_project(cwd, project):
@@ -197,6 +232,7 @@ class Session:
         self.inherited = self.from_handoff = self.retried = False
         self.manual_input = False
         self.inherited_prompt = None
+        self.reply_iteration = None
         self.unsafe = self.mixed = self.limited = self.confirmed = self.rate_limited = False
         self.failed = self.stopped = self.limit_event = self.rate_limit_event = False
         self.active = False
@@ -244,6 +280,7 @@ class Session:
             self.active = bool(self.turn)
             self.succeeded = False
             self.finished = 0
+            self.reply_iteration = None
             self.model = self.effort = None
             self.limited = self.confirmed = self.rate_limited = False
             self.failed = self.stopped = self.retried = False
@@ -309,9 +346,11 @@ class Session:
                 self.rate_limited = bool(self.model and not self.limited and (
                                     rate_limit_error(data.get('error')) or
                                     (self.rate_limit_event and not data.get('error') and not message)))
-                self.succeeded = bool(self.model and not data.get('error') and not self.failed and message)
-                self.confirmed = self.succeeded and all(
-                    word in message for word in ('HANDOFF.md', '新开', '交接点', '继续执行'))
+                self.succeeded = bool(self.model and message and not data.get('error') and not self.failed
+                                      and not self.mixed and not self.stopped)
+                self.confirmed = self.succeeded and confirms_handoff(message)
+                if self.confirmed:
+                    self.reply_iteration = opening_iteration(message)
 
     def user_message(self, content):
         if isinstance(content, str):
@@ -329,7 +368,7 @@ class Session:
             self.retried = True
             return
         if self.provider and not self.requests and len(parts) == len(content) == 1:
-            if text == PROMPT:
+            if text == PROMPT or re.fullmatch(r'本次交接为第 [0-9]{1,6} 版迭代。' + re.escape(PROMPT), text):
                 self.from_handoff = True
                 return
             match = re.match(
@@ -357,7 +396,7 @@ class Session:
         # Never trim away a qualification, include tool text or relay a mixed-media request.
         if (not text or len(text) > 400 or PRIVATE.search(text)
                 or text.startswith(('<', '#', '原会话因 Pirten', '原续接会话因 Pirten',
-                                    '请先阅读项目根目录的 HANDOFF.md', '上一次请求触发 HTTP 429'))):
+                                    '请先阅读项目根目录的 HANDOFF.md', '本次交接为第 ', '上一次请求触发 HTTP 429'))):
             self.unsafe = True
             return
         if STOP_REQUEST.search(text):
@@ -408,13 +447,17 @@ def completed_session(path, project, modified):
 
 def changed_sessions(root, project, cache, since):
     found = []
-    for cached in list(cache):
-        if cache[cached][0][2] < since * 1e9:
+    # Windows may defer updating mtime while Codex holds the rollout open.
+    # Keep following a known session while its events are still recent.
+    for cached, (key, session) in list(cache.items()):
+        if not session.active and key[2] < since * 1e9 and max(session.observed, session.finished) < since:
             del cache[cached]
     for path in root.glob('*/*/*/rollout-*.jsonl'):
         try:
             stat = path.stat()
-            if stat.st_mtime < since or path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+            if stat.st_mtime < since and path not in cache:
+                continue
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
                 continue
             key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
             old, session = cache.get(path, (None, None))
@@ -519,18 +562,22 @@ def unchanged(session):
         return False
 
 
-def handoff(path):
+def read_handoff(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 131072:
-        return None
+        return None, ''
     content = path.read_bytes()
     text = content.decode("utf-8")
     if not all(word in text for word in ("目标", "已完成", "验证", "下一步", "约束")):
-        return None
-    return path.stat().st_mtime, hashlib.sha256(content).hexdigest()
+        return None, ''
+    return (path.stat().st_mtime, hashlib.sha256(content).hexdigest()), text
 
 
-def open_desktop(project, model):
-    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + PROMPT
+def handoff(path):
+    return read_handoff(path)[0]
+
+
+def open_desktop(project, model, opening=PROMPT):
+    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + opening
     query = urlencode({"path": str(project), "prompt": prompt}, quote_via=quote)
     subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/new?" + query],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -596,38 +643,115 @@ def should_show_thread(event):
     return False
 
 
-def drain_stderr(stream, mirror=False, limit=8192):
-    chunks = []
+def read_pipe(fd):
+    """Read available bytes, returning None on timeout and empty bytes at EOF."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+            wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+        ]
+        kernel32.PeekNamedPipe.restype = wintypes.BOOL
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        available = wintypes.DWORD(0)
+        if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+            return b""
+        if not available.value:
+            time.sleep(0.2)
+            return None
+        return os.read(fd, min(available.value, 65536))
+
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    return os.read(fd, 65536) if ready else None
+
+
+def cli_lines(process, stream):
+    """Read JSONL or diagnostics without waiting for descendants to close the pipe."""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if not isinstance(fd, int):
+        # In-memory text streams already yield complete lines.
+        if hasattr(stream, '__iter__'):
+            yield from stream
+        return
+
+    pending = bytearray()
+    drain_until = None
+    while True:
+        # Drain queued bytes after exit, even if another writer keeps the pipe busy.
+        if drain_until is None and process.poll() is not None:
+            drain_until = time.monotonic() + 1
+        if drain_until is not None and time.monotonic() >= drain_until:
+            break
+        chunk = read_pipe(fd)
+        if chunk == b'' or (chunk is None and drain_until is not None):
+            break
+        if chunk is None:
+            yield None
+            continue
+        parts = chunk.split(b'\n')
+        for part in parts[:-1]:
+            pending.extend(part)
+            yield pending.decode('utf-8', errors='replace').rstrip('\r')
+            pending.clear()
+        pending.extend(parts[-1])
+        if len(parts) == 1:
+            yield None
+    if pending:
+        yield pending.decode('utf-8', errors='replace')
+
+
+def drain_stderr(process, mirror=False):
     signals = {"thread_locked": False}
+    stream = getattr(process, 'stderr', None)
     if stream is None:
-        return None, chunks, signals
+        return None, signals
 
     def reader():
-        total = 0
         try:
-            while True:
-                line = stream.readline()
-                if not isinstance(line, str) or not line:
-                    break
-                if not signals["thread_locked"] and THREAD_LOCKED.search(line):
+            for line in cli_lines(process, stream):
+                if line is None:
+                    continue
+                if THREAD_LOCKED.search(line):
                     signals["thread_locked"] = True
                 if mirror:
-                    try:
-                        sys.stderr.write(line)
-                        sys.stderr.flush()
-                    except OSError:
-                        pass
-                piece = line[-limit:]
-                chunks.append(piece)
-                total += len(piece)
-                while total > limit and len(chunks) > 1:
-                    total -= len(chunks.pop(0))
+                    print(line.rstrip('\r\n'), file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
 
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
-    return thread, chunks, signals
+    return thread, signals
+
+
+def stop_process(process):
+    if process.poll() is not None:
+        return False
+    sent = False
+    try:
+        if sys.platform == "win32":
+            result = subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            sent = result.returncode == 0
+        else:
+            process.terminate()
+            sent = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+            sent = True
+        except OSError:
+            pass
+    return sent
 
 
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None,
@@ -654,7 +778,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
     except OSError as exc:
         raise LaunchFailed("Codex 进程未能启动。") from exc
     with child as process:
-        stderr_thread, stderr_chunks, stderr_signals = drain_stderr(getattr(process, "stderr", None), mirror=not managed)
+        stderr_thread, stderr_signals = drain_stderr(process, mirror=not managed)
         if stdin_text:
             try:
                 with process.stdin:
@@ -670,10 +794,17 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         thread_id = resume_thread
         opened = already_opened
         show_progress = show and not opened
-        for line in process.stdout:
+        exit_deadline = None
+        for line in cli_lines(process, process.stdout):
+            if exit_deadline is not None and time.monotonic() >= exit_deadline:
+                break
+            if line is None:
+                continue
             try:
                 event = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(event, dict):
                 continue
             etype = event.get("type")
             if etype == "thread.started":
@@ -688,9 +819,9 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
             if show_progress and thread_id and progress_item:
                 show_progress = False
                 opened = show_thread(thread_id)
-            if etype == "item.completed":
-                item = event.get("item", {})
-                if not managed and item.get("type") == "agent_message":
+            if etype == "item.completed" and not managed:
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message":
                     print(item.get("text", ""), flush=True)
             if etype == "turn.failed":
                 err = event.get("error") if isinstance(event.get("error"), dict) else event
@@ -700,12 +831,23 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 err = event.get("error") if isinstance(event.get("error"), dict) else event
                 last_error = err
                 limited = limited or limit_error(err) or limit_error(event)
-            if etype == "turn.completed":
+            if etype == "turn.completed" and not completed:
                 completed = True
-        code = process.wait()
+                exit_deadline = time.monotonic() + CLI_EXIT_GRACE_SECONDS
+        if completed and process.poll() is None:
+            # Some clients close stdout before exiting, others leave it open indefinitely.
+            try:
+                code = process.wait(timeout=max(0, exit_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                print("Codex 已报告完成，正在结束超时未退出的 CLI。", flush=True)
+                stopped = stop_process(process)
+                code = process.wait()
+                if stopped:
+                    code = 0
+        else:
+            code = process.wait()
         if stderr_thread is not None:
-            stderr_thread.join(timeout=2)
-        stderr_text = "".join(list(stderr_chunks))
+            stderr_thread.join(timeout=1)
         final_error = turn_failed_error if turn_failed_error is not None else last_error
         if limited and not completed:
             raise SessionLimit()
@@ -714,7 +856,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         locked_stdout = (isinstance(final_error, dict) and isinstance(final_error.get("message"), str)
                          and THREAD_LOCKED.search(final_error["message"]))
         if code and not completed and resume_thread and not saw_turn_started and (
-                stderr_signals["thread_locked"] or THREAD_LOCKED.search(stderr_text) or locked_stdout):
+                stderr_signals["thread_locked"] or locked_stdout):
             raise ThreadLocked(thread_id, opened)
         if code or not completed:
             raise LaunchUncertain("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。",
@@ -990,6 +1132,9 @@ def load_retry(path):
         raise ValueError("invalid retry source_state")
     if handoff_mtime is not None and not valid_number(handoff_mtime):
         raise ValueError("invalid retry handoff_mtime")
+    iteration = data.get('reply_iteration')
+    if iteration is not None and (not isinstance(iteration, str) or not re.fullmatch(r'[0-9]{1,6}', iteration)):
+        raise ValueError("invalid handoff iteration")
     if not (valid_number(guard_since) and valid_number(first_failed_at) and valid_number(next_retry_at)):
         raise ValueError("invalid retry timestamps")
     if not (isinstance(attempts, int) and not isinstance(attempts, bool) and 1 <= attempts <= 1000):
@@ -1107,6 +1252,8 @@ def schedule_rate_limit_retry(path, retry_path, history, current, project, candi
         "opened": bool((retry and retry.get("opened")) or exc.opened),
     }
     abandoned = list(retry.get("abandoned_threads") or []) if retry else []
+    if entry_kind == 'handoff':
+        next_retry['reply_iteration'] = retry.get('reply_iteration') if retry else getattr(session, 'reply_iteration', None)
     if abandoned:
         next_retry["abandoned_threads"] = abandoned
     save_retry(retry_path, next_retry)
@@ -1258,12 +1405,25 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
             print('无法保存续接会话标记，CLI 仍在运行。', flush=True)
 
     while True:
+        if entry_kind == 'handoff' and not resume_thread:
+            try:
+                verified, document = read_handoff(project / 'HANDOFF.md')
+            except (OSError, UnicodeError):
+                verified = None
+            if verified != current:
+                if retry:
+                    clear_retry(retry_file)
+                    record_status(path, history, digest, 'uncertain')
+                return None
+            reply_iteration = retry.get('reply_iteration') if retry else getattr(session, 'reply_iteration', None)
+            prompt = handoff_prompt(document, reply_iteration)
+            recovery = prompt if prompt != PROMPT else None
         if retry_file.exists():
             clear_retry(retry_file)
         record_status(path, history, digest, "starting")
         try:
             if desktop:
-                open_desktop(project, candidate[1])
+                open_desktop(project, candidate[1], recovery or PROMPT)
             elif resume_thread:
                 launch(binary, project, *candidate, managed=managed, show=show,
                        recovery=RETRY_PROMPT, resume_thread=resume_thread, already_opened=retry["opened"],
@@ -1516,6 +1676,8 @@ def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, p
         "next_retry_at": next_retry_at,
         "opened": True,
     }
+    if kind == 'handoff':
+        recovered['reply_iteration'] = source.reply_iteration
     save_retry(retry_path, recovered)
     record_status(state_path, history, digest, "retrying")
     return recovered
@@ -1673,12 +1835,13 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     previous = current
                 continue
             if candidates:
-                if not unchanged(candidates[0]) or handoff(target) != current or disconnected(0):
+                session = candidates[0]
+                if not unchanged(session) or disconnected(0):
                     continue
                 previous = current
                 pending_retry = resume_once(
-                    state_path, history, current, project, binary, candidates[0].candidate(current[0]),
-                    managed, desktop, show, disconnected, session=candidates[0],
+                    state_path, history, current, project, binary, session.candidate(current[0]),
+                    managed, desktop, show, disconnected, session=session,
                     sessions=sessions, retry_path=retry_path, kind="handoff")
             else:
                 session = limits[0]

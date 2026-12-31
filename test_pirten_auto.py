@@ -140,6 +140,59 @@ class WindowsCompatTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
 
 
+class LaunchPipeTests(unittest.TestCase):
+    def run_cli(self, after_completion):
+        popen = subprocess.Popen
+        source = "import subprocess, sys, time\nprint('{\"type\":\"turn.completed\"}', flush=True)\n" + after_completion
+
+        def spawn(command, **options):
+            if command[0] == 'test-codex':
+                command = [sys.executable, '-u', '-c', source]
+            return popen(command, **options)
+
+        with patch('subprocess.Popen', side_effect=spawn):
+            runner['launch']('test-codex', Path.cwd(), 'magpie', 'pirten/model', managed=True)
+
+    def test_completed_turn_does_not_wait_for_descendant_pipe_eof(self):
+        import time
+
+        started = time.monotonic()
+        self.run_cli("subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], "
+                     "stdout=sys.stdout, stderr=sys.stderr)")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_nonzero_exit_after_completed_event_remains_uncertain(self):
+        with self.assertRaises(runner['LaunchUncertain']):
+            self.run_cli('sys.exit(7)')
+
+    def test_exited_cli_drains_split_utf8_and_final_line_with_open_pipe(self):
+        cli_lines = runner['cli_lines']
+        process = Mock()
+        process.poll.return_value = 0
+        stream = Mock()
+        stream.fileno.return_value = 10
+        encoded = '完成\r\n{"type":"turn.completed"}'.encode('utf-8')
+        read = Mock(side_effect=[encoded[:2], encoded[2:], None])
+        with patch.dict(cli_lines.__globals__, read_pipe=read):
+            self.assertEqual(list(cli_lines(process, stream)), [None, '完成', '{"type":"turn.completed"}'])
+
+    def test_busy_descendant_cannot_keep_an_exited_cli_open(self):
+        cli_lines = runner['cli_lines']
+        process = Mock()
+        process.poll.return_value = 0
+        stream = Mock()
+        stream.fileno.return_value = 10
+        with patch.dict(cli_lines.__globals__, read_pipe=lambda fd: b'line\n'), \
+                patch('time.monotonic', side_effect=[0, 0, 0.5, 1.1]):
+            self.assertEqual(list(cli_lines(process, stream)), ['line', 'line'])
+
+    def test_chatty_cli_is_stopped_after_completed_turn_grace_period(self):
+        stop = Mock(wraps=runner['stop_process'])
+        with patch.dict(runner['launch'].__globals__, CLI_EXIT_GRACE_SECONDS=0.2, stop_process=stop):
+            self.run_cli("for _ in range(200):\n    print('diagnostic')\n    time.sleep(0.02)")
+        stop.assert_called_once()
+
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -300,6 +353,24 @@ class LimitRecoveryTests(unittest.TestCase):
         self.records[-1]['payload']['error']['message'] = '429 retry later'
         self.assertFalse(self.read().limited)
 
+    def test_recent_events_keep_an_open_rollout_visible_when_mtime_lags(self):
+        root, cache = self.root / 'sessions', {}
+        self.records.pop()
+        self.save()
+        old = self.now - 3700
+        os.utime(self.file, (old, old))
+        scan = runner['changed_sessions']
+        self.assertTrue(scan(root, self.project, cache, old - 1)[0].active)
+        self.assertTrue(scan(root, self.project, cache, self.now)[0].active)
+        self.now += 4000
+        self.add('event_msg', type='task_complete', turn_id='a',
+                 last_agent_message='请新开会话，阅读 HANDOFF.md 继续执行。')
+        with self.file.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(self.records[-1]) + '\n')
+        os.utime(self.file, (old, old))
+        self.assertTrue(scan(root, self.project, cache, self.now - 3600)[0].confirmed)
+        self.assertEqual(scan(root, self.project, cache, self.now), [])
+
     def test_stale_file_never_overwritten_and_launch_once(self):
         stale = self.project / 'HANDOFF.md'
         stale.write_text('目标 已完成 验证 下一步 约束', encoding='utf-8')
@@ -335,6 +406,71 @@ class LimitRecoveryTests(unittest.TestCase):
         self.assertEqual(child.recovery(current, {'abc': 'completed'}), (9, runner['PROMPT']))
         self.assertIsNone(child.recovery(current, {})[1])
         self.assertIsNone(child.recovery((child.started + 1, 'abc'), {'abc': 'completed'})[1])
+
+    def test_handoff_confirmation_requires_a_clear_invitation_or_status(self):
+        end = self.records[-1]['payload']
+        end.pop('error')
+        for message, expected in [
+            ('请新开一个会话，首句直接发送：阅读 HANDOFF.md 继续执行，即可接续。', True),
+            ('请在新会话中阅读 HANDOFF.md 接续', True),
+            ('已更新 HANDOFF.md。\n持续任务：HANDOFF｜下一版为 25', True),
+            ('已更新 HANDOFF.md。本次无需新开会话，稍后继续执行。', False),
+            ('HANDOFF.md 中有一行持续任务：HANDOFF 的示例。', False),
+            ('持续任务：HANDOFF｜缺少交接文件', False),
+        ]:
+            end['last_agent_message'] = message
+            session = self.read()
+            self.assertEqual(bool(session.candidate(session.finished)), expected, message)
+        end['last_agent_message'] = '请新开会话，阅读 HANDOFF.md 继续执行。'
+        self.records[3]['payload']['content'] = '先暂停'
+        self.assertFalse(self.read().confirmed)
+        self.records[3]['payload']['content'] = '继续工作'
+        end['error'] = {'message': 'HTTP 429'}
+        self.assertFalse(self.read().confirmed)
+
+    def test_iteration_keeps_the_fixed_authorization_and_recovery_checks(self):
+        prompt = runner['handoff_prompt']
+        base = runner['PROMPT']
+        title = '# 第 23 版已合入，下一版 24\n'
+        self.assertEqual(prompt(title), '本次交接为第 24 版迭代。' + base)
+        for heading in ('# 第 23 版已合入，下一版为第 24 版', '# 24 · 任务', '# 当前版 #24', '# 迭代 24'):
+            self.assertEqual(prompt(heading), '本次交接为第 24 版迭代。' + base)
+        self.assertEqual(prompt('# 2026-12-31 交接记录'), base)
+        self.assertEqual(prompt(title, '25'), '本次交接为第 25 版迭代。' + base)
+        self.assertEqual(prompt('# 未标注版号\n下一场开场白：\n第 27 版'), base)
+        tagged = prompt(title + '- **下一场开场白**：继续第 26 版，示例文本不应进入提示。', '25')
+        self.assertEqual(tagged, '本次交接为第 26 版迭代。' + base)
+        self.records[3]['payload']['content'] = tagged
+        child = self.read()
+        current = (child.started - 1, 'abc')
+        self.assertEqual(child.recovery(current, {'abc': 'completed'}), (9, base))
+        self.assertIsNone(child.recovery(current, {})[1])
+        self.records[3]['payload']['content'] += ' extra'
+        self.assertIsNone(self.read().recovery(current, {'abc': 'completed'})[1])
+
+    def test_watcher_uses_iteration_only_from_the_confirmed_turn(self):
+        target = self.project / 'HANDOFF.md'
+        self.records.pop()
+        self.now += 5
+        self.add('event_msg', type='task_complete', turn_id='a',
+                 last_agent_message='已更新 HANDOFF.md。\n持续任务：HANDOFF｜已完成\n下一场开场白：继续第 25 版迭代')
+        self.save()
+
+        def write_handoff(seconds):
+            if seconds:
+                if target.exists():
+                    return True
+                target.write_text('# 第 24 版\n目标 已完成 验证 下一步 约束', encoding='utf-8')
+                stamp = self.now - 12
+                os.utime(target, (stamp, stamp))
+            return False
+
+        launch = Mock()
+        with patch.dict(runner['watch'].__globals__, launch=launch), patch('time.sleep', side_effect=write_handoff), \
+                patch('time.time', return_value=self.now - 20):
+            runner['watch'](self.project, self.root, 'mock')
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.kwargs['recovery'], '本次交接为第 25 版迭代。' + runner['PROMPT'])
 
     def test_newer_session_blocks_auto_start(self):
         self.save()
@@ -914,6 +1050,30 @@ class RateLimitRetryTests(unittest.TestCase):
         parsed.read()
         self.assertEqual(parsed.recovery(current, {current[1]: 'completed'}), (9, runner['PROMPT']))
 
+    def test_handoff_iteration_survives_a_429_before_thread_creation(self):
+        target = self.project / 'HANDOFF.md'
+        target.write_text('# 第 23 版\n目标 已完成 验证 下一步 约束', encoding='utf-8')
+        current = runner['handoff'](target)
+        source = runner['Session'](self.source_file, self.project)
+        source.read()
+        source.reply_iteration = '25'
+        self.state_dir.mkdir()
+        state_path, retry_path = self.state_paths()
+        history = {}
+        args = (state_path, history, current, self.project, 'codex', ('magpie', 'pirten/demo', 'high'),
+                True, False, False, lambda _: False)
+        launch = Mock(side_effect=[runner['RateLimit'](), None])
+        with patch.dict(runner['resume_once'].__globals__, launch=launch):
+            runner['resume_once'](*args, kind='handoff', session=source, retry_path=retry_path)
+            retry = runner['load_retry'](retry_path)
+            self.assertIsNone(retry['thread_id'])
+            self.assertNotIn(runner['PROMPT'], retry_path.read_text(encoding='utf-8'))
+            runner['resume_once'](*args, retry=retry, retry_path=retry_path)
+        self.assertEqual([attempt.kwargs['recovery'] for attempt in launch.call_args_list],
+                         ['本次交接为第 25 版迭代。' + runner['PROMPT']] * 2)
+        self.assertEqual(history[current[1]], 'completed')
+        self.assertFalse(retry_path.exists())
+
     def test_concurrent_watchers_respect_lock_on_persisted_retry(self):
         import time
         script = Path(__file__).with_name('pirten-auto.py')
@@ -1094,7 +1254,7 @@ class RateLimitRetryTests(unittest.TestCase):
             self.make_record(self.now + 40, 'event_msg', type='task_started', turn_id='h1'),
             self.make_record(self.now + 41, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='h1'),
             self.make_record(self.now + 60, 'event_msg', type='task_complete', turn_id='h1',
-                             last_agent_message='已到交接点，请新开会话，阅读 HANDOFF.md 继续执行'),
+                             last_agent_message='已到交接点，请新开会话，阅读 HANDOFF.md 继续执行\n下一场开场白：第 25 版'),
         ], mtime=self.now + 60)
         handoff_child = self.child_path(self.thread_id_2)
         self.write_jsonl(handoff_child, [
@@ -1115,6 +1275,7 @@ class RateLimitRetryTests(unittest.TestCase):
             handoff_file, self.now + 200)
         self.assertIsNotNone(rec_h)
         self.assertEqual(rec_h['kind'], 'handoff')
+        self.assertEqual(rec_h['reply_iteration'], '25')
         self.assertEqual(rec_h['digest'], handoff_cur[1])
         self.assertEqual(rec_h['thread_id'], self.thread_id_2)
         self.assertEqual(hist_h[handoff_cur[1]], 'retrying')

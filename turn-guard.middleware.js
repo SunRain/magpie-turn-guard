@@ -56,16 +56,19 @@ const RESPONSES_OUTPUT_TYPES = new Set([
   "computer_call_output",
 ])
 
-function estimateTokens(value) {
-  if (typeof value === "string") {
-    if (value.startsWith("data:image/")) return 2048
-    const step = Math.max(1, Math.ceil(value.length / 128))
-    let nonAscii = 0
-    for (let pos = 0; pos < value.length; pos += step) {
-      if (value.charCodeAt(pos) > 127) nonAscii++
-    }
-    return Math.ceil((value.length + 2 * Math.min(value.length, nonAscii * step)) / 3)
+function estimateTextTokens(value, asciiCharsPerToken) {
+  if (value.startsWith("data:image/")) return 2048
+  const step = Math.max(1, Math.ceil(value.length / 128))
+  let nonAscii = 0
+  for (let pos = 0; pos < value.length; pos += step) {
+    if (value.charCodeAt(pos) > 127) nonAscii++
   }
+  const nonAsciiChars = Math.min(value.length, nonAscii * step)
+  return Math.ceil((value.length - nonAsciiChars) / asciiCharsPerToken + nonAsciiChars)
+}
+
+function estimateTokens(value) {
+  if (typeof value === "string") return estimateTextTokens(value, 3)
   if (!value || typeof value !== "object") return 1
   let tokens = 2
   if (Array.isArray(value)) {
@@ -204,6 +207,12 @@ function isResponsesModelItem(it) {
 
 function isResponsesOutputItem(it) {
   return Boolean(it && typeof it === "object" && RESPONSES_OUTPUT_TYPES.has(it.type))
+}
+
+// Codex can insert named client context without a corresponding tool invocation.
+function isSyntheticOutput(item) {
+  return item.type === "function_call_output" && item.call_id == null &&
+    typeof item.name === "string" && item.name.trim() !== ""
 }
 
 function isResponsesCallItem(it) {
@@ -371,6 +380,7 @@ function summarizeToolOutput(rawOutput) {
 
 function buildResponsesDigest(foldedItems, meta, opts) {
   const userSteers = []
+  const clientContext = []
   const subagentReports = []
   const assistantCheckpoints = []
   const commandLogs = []
@@ -403,6 +413,12 @@ function buildResponsesDigest(foldedItems, meta, opts) {
         const author = typeof it.author === "string" ? it.author : "subagent"
         subagentReports.push(`[${author}] ${txt}`)
       }
+      continue
+    }
+
+    if (isSyntheticOutput(it)) {
+      const txt = extractPartsText(it.output, 1200)
+      if (txt) clientContext.push("[" + it.name.trim().replace(/\s+/g, " ").slice(0, 100) + "] " + txt)
       continue
     }
 
@@ -490,6 +506,9 @@ function buildResponsesDigest(foldedItems, meta, opts) {
     sections.push(`## 用户历史指令与中途纠偏（全部保留，共 ${userSteers.length} 条）\n` +
       userSteers.map((u, idx) => `${idx + 1}. ${u}`).join("\n"))
   }
+  if (clientContext.length > 0) {
+    sections.push("## 客户端工具上下文\n" + clientContext.join("\n"))
+  }
   if (touchedFiles.size > 0) {
     const fileLines = []
     touchedFiles.forEach((act, file) => {
@@ -527,6 +546,7 @@ function buildResponsesDigest(foldedItems, meta, opts) {
   const ending = sections[sections.length - 1]
   const groups = [
     ["用户目标与最近纠偏", userSteers, 4],
+    ["客户端工具上下文", clientContext, 2],
     ["目标及计划", [latestGoal, latestPlan].filter(Boolean), 2],
     ["近期变更", Array.from(touchedFiles.keys()).slice(-30), 1],
     ["进展及子任务", subagentReports.slice(-3).concat(assistantCheckpoints.slice(-5)), 2],
@@ -586,7 +606,8 @@ function safeTurnCuts(input, turns) {
     const item = input[index]
     const hosted = item && ((item.execution === "server" &&
       (item.type === "tool_search_call" || item.type === "tool_search_output")) ||
-      (item.type === "mcp_call" && item.call_id == null))
+      (item.type === "mcp_call" && item.call_id == null) ||
+      isSyntheticOutput(item))
     if (!hosted && isResponsesCallItem(item)) {
       const id = item.call_id
       if (typeof id !== "string" || !id.trim() || seen.has(id)) return []
@@ -1050,9 +1071,11 @@ const PIRTEN_HANDOFF_WARN_TURNS = 78
 const PIRTEN_HANDOFF_CRITICAL_TURNS = 90
 const PIRTEN_HANDOFF_WARN_TOKENS = 180000
 const PIRTEN_HANDOFF_CRITICAL_TOKENS = 220000
+// Pirten's read-only estimate is calibrated separately from folding budgets.
+const PIRTEN_ASCII_CHARS_PER_TOKEN = 4
 
 function estimatePirtenTokens(value) {
-  if (typeof value === "string") return estimateTokens(value)
+  if (typeof value === "string") return estimateTextTokens(value, PIRTEN_ASCII_CHARS_PER_TOKEN)
   if (!value || typeof value !== "object") return 1
   let tokens = 2
   if (Array.isArray(value)) {
@@ -1062,7 +1085,7 @@ function estimatePirtenTokens(value) {
   } else {
     for (const key of Object.keys(value)) {
       if (key === "encrypted_content" || key === "signature") continue
-      tokens += 3 + Math.ceil(key.length / 3) + estimatePirtenTokens(value[key])
+      tokens += 3 + Math.ceil(key.length / PIRTEN_ASCII_CHARS_PER_TOKEN) + estimatePirtenTokens(value[key])
     }
   }
   return tokens
