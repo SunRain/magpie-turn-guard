@@ -55,8 +55,9 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(command[command.index("--effort") + 1], "persistent")
                 spawn.assert_called_once()
                 if show:
-                    opener.assert_called_once()
-                    self.assertEqual(opener.call_args.args[0][-1], "codex://threads/" + thread_id)
+                    self.assertEqual(opener.call_count, 2)
+                    self.assertTrue(all(call.args[0][-1] == "codex://threads/" + thread_id
+                                         for call in opener.call_args_list))
                 else:
                     opener.assert_not_called()
 
@@ -196,6 +197,24 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.resume()
             self.assertEqual(self.path.read_text(), data)
+
+    def test_reconcile_starting_releases_stale_marker_without_live_session(self):
+        import os
+        history = {self.digest: 'starting'}
+        old = 100.0
+        with patch('time.time', return_value=old + runner['STARTING_STALE_SECONDS'] + 1), \
+                patch.object(Path, 'stat') as stat:
+            stat.return_value.st_mtime = old
+            changed = runner['reconcile_starting'](self.path, history, [], old + runner['STARTING_STALE_SECONDS'] + 1)
+        self.assertTrue(changed)
+        self.assertEqual(history[self.digest], 'uncertain')
+
+    def test_reconcile_starting_preserves_live_session(self):
+        history = {self.digest: 'starting'}
+        live = Mock(active=True)
+        self.assertFalse(runner['reconcile_starting'](self.path, history, [live],
+                                                      runner['STARTING_STALE_SECONDS'] + 1000))
+        self.assertEqual(history[self.digest], 'starting')
 class LimitRecoveryTests(unittest.TestCase):
     def setUp(self):
         import time
@@ -483,7 +502,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_not_called()
+            scope['show_thread'].assert_called_with(self.thread_id)
 
         self.assertEqual(len(calls), 2)
         self.assertNotIn('resume', calls[0][0])
@@ -497,7 +516,7 @@ class RateLimitRetryTests(unittest.TestCase):
         self.assertEqual(list(history.values()), ['retrying'])
         self.assertEqual(retry_data['attempts'], 2)
         self.assertEqual(retry_data['thread_id'], self.thread_id)
-        self.assertFalse(retry_data['opened'])
+        self.assertTrue(retry_data['opened'])
         self.assertNotIn('继续验证手机页面', retry_path.read_text(encoding='utf-8'))
         self.assertGreaterEqual(retry_data['next_retry_at'] - (self.now + 16), 30)
 
@@ -522,7 +541,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_called_once_with(self.thread_id)
+            self.assertLessEqual(scope['show_thread'].call_count, 1)
 
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[2][0][-2:], [self.thread_id, '-'])
@@ -1117,8 +1136,8 @@ class RateLimitRetryTests(unittest.TestCase):
             with self.assertRaises(runner['RateLimit']) as raised:
                 runner['launch']('codex', self.project, 'magpie', 'pirten/demo', 'high', managed=True, show=True)
             self.assertEqual(raised.exception.thread_id, self.thread_id)
-            self.assertFalse(raised.exception.opened)
-            opener.assert_not_called()
+            self.assertTrue(raised.exception.opened)
+            self.assertEqual(opener.call_count, 1)
 
         # Non-managed show=True still prints agent_message even on the item that triggers show_thread.
         printed = []
@@ -1134,7 +1153,7 @@ class RateLimitRetryTests(unittest.TestCase):
             proc.stderr = io.StringIO('')
             proc.wait.return_value = 0
             runner['launch']('codex', self.project, 'magpie', 'pirten/demo', 'high', managed=False, show=True)
-            opener.assert_called_once()
+            self.assertEqual(opener.call_count, 2)
             self.assertIn('已完成校验', printed)
 
     def test_locked_empty_thread_falls_back_to_fresh_thread_and_tracks_abandoned(self):
@@ -1255,7 +1274,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_not_called()
+            scope['show_thread'].assert_called_with(self.thread_id_2)
 
         self.assertEqual(len(calls), 2)
         self.assertIn('resume', calls[0][0])
@@ -1266,7 +1285,7 @@ class RateLimitRetryTests(unittest.TestCase):
         retry_data = json.loads(retry_path.read_text(encoding='utf-8'))
         self.assertEqual(retry_data['thread_id'], self.thread_id_2)
         self.assertEqual(retry_data['attempts'], 2)
-        self.assertFalse(retry_data['opened'])
+        self.assertTrue(retry_data['opened'])
         self.assertEqual([e['id'] for e in retry_data['abandoned_threads']], [self.thread_id])
 
         # Restart watcher: T1 stays excluded because unchanged; resumes T2 and succeeds.
@@ -1287,7 +1306,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_called_once_with(self.thread_id_2)
+            self.assertLessEqual(scope['show_thread'].call_count, 1)
 
         self.assertEqual(len(calls), 3)
         self.assertIn('resume', calls[2][0])

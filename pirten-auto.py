@@ -29,6 +29,7 @@ VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ul
 BACKOFF_SECONDS = (15, 30, 60, 120, 300, 600, 900)
 MAX_RETRY_WINDOW = 26 * 3600
 MAX_LOCK_FALLBACKS = 4
+STARTING_STALE_SECONDS = 15 * 60
 
 
 def use_utf8_stdio():
@@ -420,6 +421,31 @@ def changed_sessions(root, project, cache, since):
     return found
 
 
+def reconcile_starting(state_path, history, recent, now):
+    """Release a startup marker left by a dead watcher, while preserving live work."""
+    if not any(status == "starting" for status in history.values()):
+        return False
+    try:
+        age = now - state_path.stat().st_mtime
+    except OSError:
+        age = STARTING_STALE_SECONDS
+    if age < STARTING_STALE_SECONDS or any(session.active for session in recent):
+        return False
+    changed = False
+    for digest, status in list(history.items()):
+        if status == "starting":
+            record_status(state_path, history, digest, "uncertain")
+            changed = True
+    return changed
+
+
+def active_thread(recent, state_mtime):
+    candidates = [session for session in recent
+                  if session.active and session.model and valid_thread_id(session.session_id)
+                  and session.observed >= state_mtime]
+    return max(candidates, key=lambda session: (session.observed, session.started), default=None)
+
+
 def notify(level):
     text = {1: '请整理任务进度，准备交接。', 2: '已到交接点，请现在保存 HANDOFF.md。',
             3: '接近调用上限，请立即保存进度并交接。'}[level]
@@ -477,13 +503,15 @@ def open_desktop(project, model):
 def show_thread(thread_id):
     if not valid_thread_id(thread_id):
         print("会话 ID 无效，未打开桌面。请勿重复发送。", flush=True)
-        return
+        return False
     try:
         subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/" + thread_id],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=10, check=True)
+        return True
     except (OSError, subprocess.SubprocessError):
         print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
+        return False
 
 
 class SessionLimit(Exception):
@@ -605,6 +633,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         turn_failed_error = None
         thread_id = resume_thread
         opened = False
+        show_on_finish = show
         for line in process.stdout:
             try:
                 event = json.loads(line)
@@ -620,8 +649,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 saw_turn_started = True
             if show and thread_id and should_show_thread(event):
                 show = False
-                opened = True
-                show_thread(thread_id)
+                opened = show_thread(thread_id) or opened
             if etype == "item.completed":
                 item = event.get("item", {})
                 if not managed and item.get("type") == "agent_message":
@@ -640,6 +668,8 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         if stderr_thread is not None:
             stderr_thread.join(timeout=2)
         stderr_text = "".join(list(stderr_chunks))
+        if show_on_finish and thread_id:
+            opened = show_thread(thread_id) or opened
         final_error = turn_failed_error if turn_failed_error is not None else last_error
         if limited and not completed:
             raise SessionLimit()
@@ -1501,12 +1531,24 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             previous = handoff(target)
         except (OSError, UnicodeError):
             previous = None
+        cache = {}
+        try:
+            state_mtime = state_path.stat().st_mtime
+        except OSError:
+            state_mtime = since
+        bootstrap = changed_sessions(sessions, project, cache, max(0, state_mtime - 3600))
+        if reconcile_starting(state_path, history, bootstrap, since):
+            print("上次交接监听已停止，已解除过期 starting 状态。", flush=True)
+        if show and any(status in ("starting", "uncertain") for status in history.values()):
+            live = active_thread(bootstrap, state_mtime)
+            if live is not None:
+                show_thread(live.session_id)
+                print("已重新打开仍在运行的交接会话。", flush=True)
         if pending_retry is None and not desktop and sessions.is_dir():
             pending_retry = recover_legacy_rate_limit_retry(
                 state_path, retry_path, history, sessions, project, target, since)
         if any(status in ("starting", "uncertain") for status in history.values()):
             print("存在结果待核对的交接，请在 Codex 检查历史会话。", flush=True)
-        cache = {}
         reported = None
         print('已开始监听 Pirten 交接。' if managed else '等待本项目下一次 Pirten 交接，Ctrl+C 取消。', flush=True)
         if pending_retry is not None:
