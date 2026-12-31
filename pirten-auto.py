@@ -29,6 +29,7 @@ VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ul
 BACKOFF_SECONDS = (15, 30, 60, 120, 300, 600, 900)
 MAX_RETRY_WINDOW = 26 * 3600
 MAX_LOCK_FALLBACKS = 4
+CLI_EXIT_GRACE_SECONDS = 30
 
 
 def use_utf8_stdio():
@@ -577,38 +578,115 @@ def should_show_thread(event):
     return False
 
 
-def drain_stderr(stream, mirror=False, limit=8192):
-    chunks = []
+def read_pipe(fd):
+    """Read available bytes, returning None on timeout and empty bytes at EOF."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+            wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+        ]
+        kernel32.PeekNamedPipe.restype = wintypes.BOOL
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        available = wintypes.DWORD(0)
+        if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+            return b""
+        if not available.value:
+            time.sleep(0.2)
+            return None
+        return os.read(fd, min(available.value, 65536))
+
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    return os.read(fd, 65536) if ready else None
+
+
+def cli_lines(process, stream):
+    """Read JSONL or diagnostics without waiting for descendants to close the pipe."""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if not isinstance(fd, int):
+        # In-memory text streams already yield complete lines.
+        if hasattr(stream, '__iter__'):
+            yield from stream
+        return
+
+    pending = bytearray()
+    drain_until = None
+    while True:
+        # Drain queued bytes after exit, even if another writer keeps the pipe busy.
+        if drain_until is None and process.poll() is not None:
+            drain_until = time.monotonic() + 1
+        if drain_until is not None and time.monotonic() >= drain_until:
+            break
+        chunk = read_pipe(fd)
+        if chunk == b'' or (chunk is None and drain_until is not None):
+            break
+        if chunk is None:
+            yield None
+            continue
+        parts = chunk.split(b'\n')
+        for part in parts[:-1]:
+            pending.extend(part)
+            yield pending.decode('utf-8', errors='replace').rstrip('\r')
+            pending.clear()
+        pending.extend(parts[-1])
+        if len(parts) == 1:
+            yield None
+    if pending:
+        yield pending.decode('utf-8', errors='replace')
+
+
+def drain_stderr(process, mirror=False):
     signals = {"thread_locked": False}
+    stream = getattr(process, 'stderr', None)
     if stream is None:
-        return None, chunks, signals
+        return None, signals
 
     def reader():
-        total = 0
         try:
-            while True:
-                line = stream.readline()
-                if not isinstance(line, str) or not line:
-                    break
-                if not signals["thread_locked"] and THREAD_LOCKED.search(line):
+            for line in cli_lines(process, stream):
+                if line is None:
+                    continue
+                if THREAD_LOCKED.search(line):
                     signals["thread_locked"] = True
                 if mirror:
-                    try:
-                        sys.stderr.write(line)
-                        sys.stderr.flush()
-                    except OSError:
-                        pass
-                piece = line[-limit:]
-                chunks.append(piece)
-                total += len(piece)
-                while total > limit and len(chunks) > 1:
-                    total -= len(chunks.pop(0))
+                    print(line.rstrip('\r\n'), file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
 
     thread = threading.Thread(target=reader, daemon=True)
     thread.start()
-    return thread, chunks, signals
+    return thread, signals
+
+
+def stop_process(process):
+    if process.poll() is not None:
+        return False
+    sent = False
+    try:
+        if sys.platform == "win32":
+            result = subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            sent = result.returncode == 0
+        else:
+            process.terminate()
+            sent = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+            sent = True
+        except OSError:
+            pass
+    return sent
 
 
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None,
@@ -635,7 +713,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
     except OSError as exc:
         raise LaunchFailed("Codex 进程未能启动。") from exc
     with child as process:
-        stderr_thread, stderr_chunks, stderr_signals = drain_stderr(getattr(process, "stderr", None), mirror=not managed)
+        stderr_thread, stderr_signals = drain_stderr(process, mirror=not managed)
         if stdin_text:
             try:
                 with process.stdin:
@@ -650,10 +728,17 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         turn_failed_error = None
         thread_id = resume_thread
         opened = False
-        for line in process.stdout:
+        exit_deadline = None
+        for line in cli_lines(process, process.stdout):
+            if exit_deadline is not None and time.monotonic() >= exit_deadline:
+                break
+            if line is None:
+                continue
             try:
                 event = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(event, dict):
                 continue
             etype = event.get("type")
             if etype == "thread.started" and not thread_id:
@@ -667,9 +752,9 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 show = False
                 opened = True
                 show_thread(thread_id)
-            if etype == "item.completed":
-                item = event.get("item", {})
-                if not managed and item.get("type") == "agent_message":
+            if etype == "item.completed" and not managed:
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message":
                     print(item.get("text", ""), flush=True)
             if etype == "turn.failed":
                 err = event.get("error") if isinstance(event.get("error"), dict) else event
@@ -679,12 +764,23 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 err = event.get("error") if isinstance(event.get("error"), dict) else event
                 last_error = err
                 limited = limited or limit_error(err) or limit_error(event)
-            if etype == "turn.completed":
+            if etype == "turn.completed" and not completed:
                 completed = True
-        code = process.wait()
+                exit_deadline = time.monotonic() + CLI_EXIT_GRACE_SECONDS
+        if completed and process.poll() is None:
+            # Some clients close stdout before exiting, others leave it open indefinitely.
+            try:
+                code = process.wait(timeout=max(0, exit_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                print("Codex 已报告完成，正在结束超时未退出的 CLI。", flush=True)
+                stopped = stop_process(process)
+                code = process.wait()
+                if stopped:
+                    code = 0
+        else:
+            code = process.wait()
         if stderr_thread is not None:
-            stderr_thread.join(timeout=2)
-        stderr_text = "".join(list(stderr_chunks))
+            stderr_thread.join(timeout=1)
         final_error = turn_failed_error if turn_failed_error is not None else last_error
         if limited and not completed:
             raise SessionLimit()
@@ -693,7 +789,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         locked_stdout = (isinstance(final_error, dict) and isinstance(final_error.get("message"), str)
                          and THREAD_LOCKED.search(final_error["message"]))
         if code and not completed and resume_thread and not saw_turn_started and (
-                stderr_signals["thread_locked"] or THREAD_LOCKED.search(stderr_text) or locked_stdout):
+                stderr_signals["thread_locked"] or locked_stdout):
             raise ThreadLocked(thread_id, opened)
         if code or not completed:
             raise LaunchUncertain("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。",

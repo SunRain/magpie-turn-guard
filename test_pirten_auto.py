@@ -123,6 +123,59 @@ class WindowsCompatTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
 
 
+class LaunchPipeTests(unittest.TestCase):
+    def run_cli(self, after_completion):
+        popen = subprocess.Popen
+        source = "import subprocess, sys, time\nprint('{\"type\":\"turn.completed\"}', flush=True)\n" + after_completion
+
+        def spawn(command, **options):
+            if command[0] == 'test-codex':
+                command = [sys.executable, '-u', '-c', source]
+            return popen(command, **options)
+
+        with patch('subprocess.Popen', side_effect=spawn):
+            runner['launch']('test-codex', Path.cwd(), 'magpie', 'pirten/model', managed=True)
+
+    def test_completed_turn_does_not_wait_for_descendant_pipe_eof(self):
+        import time
+
+        started = time.monotonic()
+        self.run_cli("subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], "
+                     "stdout=sys.stdout, stderr=sys.stderr)")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_nonzero_exit_after_completed_event_remains_uncertain(self):
+        with self.assertRaises(runner['LaunchUncertain']):
+            self.run_cli('sys.exit(7)')
+
+    def test_exited_cli_drains_split_utf8_and_final_line_with_open_pipe(self):
+        cli_lines = runner['cli_lines']
+        process = Mock()
+        process.poll.return_value = 0
+        stream = Mock()
+        stream.fileno.return_value = 10
+        encoded = '完成\r\n{"type":"turn.completed"}'.encode('utf-8')
+        read = Mock(side_effect=[encoded[:2], encoded[2:], None])
+        with patch.dict(cli_lines.__globals__, read_pipe=read):
+            self.assertEqual(list(cli_lines(process, stream)), [None, '完成', '{"type":"turn.completed"}'])
+
+    def test_busy_descendant_cannot_keep_an_exited_cli_open(self):
+        cli_lines = runner['cli_lines']
+        process = Mock()
+        process.poll.return_value = 0
+        stream = Mock()
+        stream.fileno.return_value = 10
+        with patch.dict(cli_lines.__globals__, read_pipe=lambda fd: b'line\n'), \
+                patch('time.monotonic', side_effect=[0, 0, 0.5, 1.1]):
+            self.assertEqual(list(cli_lines(process, stream)), ['line', 'line'])
+
+    def test_chatty_cli_is_stopped_after_completed_turn_grace_period(self):
+        stop = Mock(wraps=runner['stop_process'])
+        with patch.dict(runner['launch'].__globals__, CLI_EXIT_GRACE_SECONDS=0.2, stop_process=stop):
+            self.run_cli("for _ in range(200):\n    print('diagnostic')\n    time.sleep(0.02)")
+        stop.assert_called_once()
+
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
