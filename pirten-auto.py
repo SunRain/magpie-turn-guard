@@ -49,6 +49,39 @@ def route(provider, model):
     return provider == "pirten" or (provider == "magpie" and model.startswith("pirten/"))
 
 
+def confirms_handoff(message):
+    if not isinstance(message, str) or 'HANDOFF.md' not in message:
+        return False
+    if re.search(r'(?m)^[ \t]*(?:[-*] +)?持续任务[：:][ \t]*HANDOFF[ \t]*(?:[｜|]|\r?$)', message):
+        return True
+    if all(word in message for word in ('新开', '交接点', '继续执行')):
+        return True
+    # Require an explicit invitation, so a mention of a future handoff is insufficient.
+    return bool(re.search(r'请(?:新开(?:一个)?会话|在新会话中?)[^。！？]{0,100}?'
+                          r'(?:阅读|读取)\s*\x60?HANDOFF\.md\x60?[\s，,]*(?:继续执行|接续)', message))
+
+
+def iteration_number(line):
+    # Carry only a version number into the new prompt, never free-form instructions.
+    match = (re.search(r'下一?版\s*(?:为|是)?\s*#?\s*([0-9]{1,6})(?![0-9])', line)
+             or re.search(r'第\s*([0-9]{1,6})\s*版', line)
+             or re.search(r'(?:迭代|iteration)\s*#?\s*([0-9]{1,6})(?![0-9])', line, re.I))
+    return match[1] if match else None
+
+
+def opening_iteration(text):
+    for line in text.splitlines():
+        opening = re.match(r'^\s*(?:[-*]\s*)?(?:\*\*|__)?下一场开场白(?:\*\*|__)?\s*[:：](.+)', line)
+        if opening:
+            return iteration_number(opening[1])
+
+
+def handoff_prompt(document, reply_iteration=None):
+    heading = next((line for line in document.splitlines() if line.lstrip().startswith('# ')), '')
+    number = opening_iteration(document) or reply_iteration or iteration_number(heading)
+    return f'本次交接为第 {number} 版迭代。' + PROMPT if number else PROMPT
+
+
 def same_project(cwd, project):
     if not isinstance(cwd, str):
         return False
@@ -195,6 +228,7 @@ class Session:
         self.request_count = 0
         self.inherited = self.from_handoff = self.retried = False
         self.inherited_prompt = None
+        self.reply_iteration = None
         self.unsafe = self.mixed = self.limited = self.confirmed = self.rate_limited = False
         self.failed = self.stopped = self.limit_event = self.rate_limit_event = False
         self.active = False
@@ -240,6 +274,7 @@ class Session:
             self.turns += 1
             self.active = bool(self.turn)
             self.finished = 0
+            self.reply_iteration = None
             self.model = self.effort = None
             self.limited = self.confirmed = self.rate_limited = False
             self.failed = self.stopped = self.retried = False
@@ -302,7 +337,9 @@ class Session:
                                     rate_limit_error(data.get('error')) or
                                     (self.rate_limit_event and not data.get('error') and not message)))
                 self.confirmed = bool(self.model and not data.get('error') and not self.failed and
-                                      all(word in message for word in ('HANDOFF.md', '新开', '交接点', '继续执行')))
+                                      not self.mixed and not self.stopped and confirms_handoff(message))
+                if self.confirmed:
+                    self.reply_iteration = opening_iteration(message)
 
     def user_message(self, content):
         if isinstance(content, str):
@@ -320,7 +357,7 @@ class Session:
             self.retried = True
             return
         if self.provider and not self.requests and len(parts) == len(content) == 1:
-            if text == PROMPT:
+            if text == PROMPT or re.fullmatch(r'本次交接为第 [0-9]{1,6} 版迭代。' + re.escape(PROMPT), text):
                 self.from_handoff = True
                 return
             match = re.match(
@@ -347,7 +384,7 @@ class Session:
         # Never trim away a qualification, include tool text or relay a mixed-media request.
         if (not text or len(text) > 400 or PRIVATE.search(text)
                 or text.startswith(('<', '#', '原会话因 Pirten', '原续接会话因 Pirten',
-                                    '请先阅读项目根目录的 HANDOFF.md', '上一次请求触发 HTTP 429'))):
+                                    '请先阅读项目根目录的 HANDOFF.md', '本次交接为第 ', '上一次请求触发 HTTP 429'))):
             self.unsafe = True
             return
         if STOP_REQUEST.search(text):
@@ -398,13 +435,17 @@ def completed_session(path, project, modified):
 
 def changed_sessions(root, project, cache, since):
     found = []
-    for cached in list(cache):
-        if cache[cached][0][2] < since * 1e9:
+    # Windows may defer updating mtime while Codex holds the rollout open.
+    # Keep following a known session while its events are still recent.
+    for cached, (key, session) in list(cache.items()):
+        if not session.active and key[2] < since * 1e9 and max(session.observed, session.finished) < since:
             del cache[cached]
     for path in root.glob('*/*/*/rollout-*.jsonl'):
         try:
             stat = path.stat()
-            if stat.st_mtime < since or path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+            if stat.st_mtime < since and path not in cache:
+                continue
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
                 continue
             key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
             old, session = cache.get(path, (None, None))
@@ -455,18 +496,22 @@ def unchanged(session):
         return False
 
 
-def handoff(path):
+def read_handoff(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 131072:
-        return None
+        return None, ''
     content = path.read_bytes()
     text = content.decode("utf-8")
     if not all(word in text for word in ("目标", "已完成", "验证", "下一步", "约束")):
-        return None
-    return path.stat().st_mtime, hashlib.sha256(content).hexdigest()
+        return None, ''
+    return (path.stat().st_mtime, hashlib.sha256(content).hexdigest()), text
 
 
-def open_desktop(project, model):
-    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + PROMPT
+def handoff(path):
+    return read_handoff(path)[0]
+
+
+def open_desktop(project, model, opening=PROMPT):
+    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + opening
     query = urlencode({"path": str(project), "prompt": prompt}, quote_via=quote)
     subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/new?" + query],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -916,6 +961,9 @@ def load_retry(path):
         raise ValueError("invalid retry source_state")
     if handoff_mtime is not None and not valid_number(handoff_mtime):
         raise ValueError("invalid retry handoff_mtime")
+    iteration = data.get('reply_iteration')
+    if iteration is not None and (not isinstance(iteration, str) or not re.fullmatch(r'[0-9]{1,6}', iteration)):
+        raise ValueError("invalid handoff iteration")
     if not (valid_number(guard_since) and valid_number(first_failed_at) and valid_number(next_retry_at)):
         raise ValueError("invalid retry timestamps")
     if not (isinstance(attempts, int) and not isinstance(attempts, bool) and 1 <= attempts <= 1000):
@@ -1033,6 +1081,8 @@ def schedule_rate_limit_retry(path, retry_path, history, current, project, candi
         "opened": bool((retry and retry.get("opened")) or exc.opened),
     }
     abandoned = list(retry.get("abandoned_threads") or []) if retry else []
+    if entry_kind == 'handoff':
+        next_retry['reply_iteration'] = retry.get('reply_iteration') if retry else getattr(session, 'reply_iteration', None)
     if abandoned:
         next_retry["abandoned_threads"] = abandoned
     save_retry(retry_path, next_retry)
@@ -1178,12 +1228,25 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
     locked_fallback_used = False
     launch_failures = 0
     while True:
+        if entry_kind == 'handoff' and not resume_thread:
+            try:
+                verified, document = read_handoff(project / 'HANDOFF.md')
+            except (OSError, UnicodeError):
+                verified = None
+            if verified != current:
+                if retry:
+                    clear_retry(retry_file)
+                    record_status(path, history, digest, 'uncertain')
+                return None
+            reply_iteration = retry.get('reply_iteration') if retry else getattr(session, 'reply_iteration', None)
+            prompt = handoff_prompt(document, reply_iteration)
+            recovery = prompt if prompt != PROMPT else None
         if retry_file.exists():
             clear_retry(retry_file)
         record_status(path, history, digest, "starting")
         try:
             if desktop:
-                open_desktop(project, candidate[1])
+                open_desktop(project, candidate[1], recovery or PROMPT)
             elif resume_thread:
                 launch(binary, project, *candidate, managed=managed, show=launch_show,
                        recovery=RETRY_PROMPT, resume_thread=resume_thread)
@@ -1581,12 +1644,13 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     previous = current
                 continue
             if candidates:
-                if not unchanged(candidates[0]) or handoff(target) != current or disconnected(0):
+                session = candidates[0]
+                if not unchanged(session) or disconnected(0):
                     continue
                 previous = current
                 pending_retry = resume_once(
-                    state_path, history, current, project, binary, candidates[0].candidate(current[0]),
-                    managed, desktop, show, disconnected, session=candidates[0],
+                    state_path, history, current, project, binary, session.candidate(current[0]),
+                    managed, desktop, show, disconnected, session=session,
                     sessions=sessions, retry_path=retry_path, kind="handoff")
             else:
                 session = limits[0]
