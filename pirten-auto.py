@@ -64,9 +64,10 @@ def confirms_handoff(message):
 
 def iteration_number(line):
     # Carry only a version number into the new prompt, never free-form instructions.
-    match = (re.search(r'下一?版\s*(?:为|是)?\s*#?\s*([0-9]{1,6})(?![0-9])', line)
+    match = (re.search(r'下一?版\s*[为是:：]?\s*[#第]?\s*([0-9]{1,6})(?![0-9])', line)
              or re.search(r'第\s*([0-9]{1,6})\s*版', line)
-             or re.search(r'(?:迭代|iteration)\s*#?\s*([0-9]{1,6})(?![0-9])', line, re.I))
+             or re.search(r'(?:本版|当前版|迭代|iteration)\s*#?\s*([0-9]{1,6})(?![0-9])', line, re.I)
+             or re.match(r'^\s*#\s+([0-9]{1,6})\s*[·・:：—]', line))
     return match[1] if match else None
 
 
@@ -1594,6 +1595,8 @@ def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, p
         "next_retry_at": next_retry_at,
         "opened": True,
     }
+    if kind == 'handoff':
+        recovered['reply_iteration'] = source.reply_iteration
     save_retry(retry_path, recovered)
     record_status(state_path, history, digest, "retrying")
     return recovered

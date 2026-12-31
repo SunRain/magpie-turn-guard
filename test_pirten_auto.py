@@ -397,6 +397,9 @@ class LimitRecoveryTests(unittest.TestCase):
         base = runner['PROMPT']
         title = '# 第 23 版已合入，下一版 24\n'
         self.assertEqual(prompt(title), '本次交接为第 24 版迭代。' + base)
+        for heading in ('# 第 23 版已合入，下一版为第 24 版', '# 24 · 任务', '# 当前版 #24', '# 迭代 24'):
+            self.assertEqual(prompt(heading), '本次交接为第 24 版迭代。' + base)
+        self.assertEqual(prompt('# 2026-12-31 交接记录'), base)
         self.assertEqual(prompt(title, '25'), '本次交接为第 25 版迭代。' + base)
         self.assertEqual(prompt('# 未标注版号\n下一场开场白：\n第 27 版'), base)
         tagged = prompt(title + '- **下一场开场白**：继续第 26 版，示例文本不应进入提示。', '25')
@@ -1143,7 +1146,7 @@ class RateLimitRetryTests(unittest.TestCase):
             self.make_record(self.now + 40, 'event_msg', type='task_started', turn_id='h1'),
             self.make_record(self.now + 41, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='h1'),
             self.make_record(self.now + 60, 'event_msg', type='task_complete', turn_id='h1',
-                             last_agent_message='已到交接点，请新开会话，阅读 HANDOFF.md 继续执行'),
+                             last_agent_message='已到交接点，请新开会话，阅读 HANDOFF.md 继续执行\n下一场开场白：第 25 版'),
         ], mtime=self.now + 60)
         handoff_child = self.child_path(self.thread_id_2)
         self.write_jsonl(handoff_child, [
@@ -1164,6 +1167,7 @@ class RateLimitRetryTests(unittest.TestCase):
             handoff_file, self.now + 200)
         self.assertIsNotNone(rec_h)
         self.assertEqual(rec_h['kind'], 'handoff')
+        self.assertEqual(rec_h['reply_iteration'], '25')
         self.assertEqual(rec_h['digest'], handoff_cur[1])
         self.assertEqual(rec_h['thread_id'], self.thread_id_2)
         self.assertEqual(hist_h[handoff_cur[1]], 'retrying')
