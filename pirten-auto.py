@@ -1683,7 +1683,7 @@ def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, p
     return recovered
 
 
-def watch(project, home, binary, managed=False, desktop=False, show=False):
+def watch(project, home, binary, managed=False, desktop=False, show=False, watch_since_ms=None):
     disconnected = watch_stdin() if managed else time.sleep
     sessions = home / "sessions"
     if not managed and not sessions.is_dir():
@@ -1740,10 +1740,15 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
         target = project / 'HANDOFF.md'
         since = time.time()
-        try:
-            previous = handoff(target)
-        except (OSError, UnicodeError):
+        if managed and watch_since_ms is not None:
+            # The host keeps the start of the outage across failed restarts.
+            since = min(since, max(since - MAX_RETRY_WINDOW, watch_since_ms / 1000))
             previous = None
+        else:
+            try:
+                previous = handoff(target)
+            except (OSError, UnicodeError):
+                previous = None
         cache = {}
         recovered = None
         had_starting = 'starting' in history.values()
@@ -1771,7 +1776,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                       flush=True)
         while not disconnected(2):
             now = time.time()
-            scan_since = max(since - 3600, now - 3600)
+            scan_since = min(since, now - 3600) if reported is None else now - 3600
             if recovered or 'starting' in history.values():
                 scan_since = min(scan_since, since - MAX_RETRY_WINDOW)
             if pending_retry is not None:
@@ -1817,7 +1822,8 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     return
                 continue
             fresh = current and current[0] >= since and (not previous or previous[1] != current[1])
-            candidates = [s for s in recent if current and (fresh or s is recovered) and s.candidate(current[0])]
+            candidates = [s for s in recent if current and current[1] not in history
+                          and (fresh or s is recovered) and s.candidate(current[0])]
             limits = [s for s in recent if s.complete and s.limited and (s.finished >= since or s is recovered)
                       and recovery_id(s) not in history]
             if recovered and (not limits or now - recovered.finished >= 5):
@@ -1836,6 +1842,11 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 continue
             if candidates:
                 session = candidates[0]
+                if any(s is not session and (s.started >= session.finished or s.finished >= session.finished
+                       or (s.active and s.observed >= session.finished)) for s in recent):
+                    previous = current
+                    print('PIRTEN_RESULT 12', flush=True)
+                    continue
                 if not unchanged(session) or disconnected(0):
                     continue
                 previous = current
@@ -1883,6 +1894,7 @@ if __name__ == "__main__":
     parser.add_argument("project", nargs="?", default=".")
     parser.add_argument("--prompt-project", action="store_true")
     parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--watch-since-ms", type=int, help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--desktop", action="store_true", help="在 macOS 打开 Codex 新对话草稿，确认后发送")
     mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 打开同一会话")
@@ -1898,6 +1910,7 @@ if __name__ == "__main__":
     if not binary and not args.desktop:
         parser.error("请先安装 Codex CLI 并加入 PATH")
     try:
-        watch(project, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), binary, args.managed, args.desktop, args.show_thread)
+        watch(project, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), binary, args.managed,
+              args.desktop, args.show_thread, args.watch_since_ms)
     except KeyboardInterrupt:
         sys.exit(130)

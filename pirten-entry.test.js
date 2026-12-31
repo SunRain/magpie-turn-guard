@@ -8,7 +8,6 @@ import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
-import turnGuard from './server.js'
 
 function settings() {
   const fields = {
@@ -44,8 +43,17 @@ async function waitUntil(condition, message, logs) {
   assert.fail([message, ...logs].join('\n'))
 }
 
-test('plugin starts one managed watcher, resumes once and stops on disable', async t => {
+test('plugin starts one managed watcher, resumes once and stops on disable', t => exerciseWatcher(t, false))
+
+test('an unexpected watcher exit recovers the handoff written during the outage once', t => exerciseWatcher(t, true))
+
+async function exerciseWatcher(t, interrupt) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'pirten-')))
+  mkdirSync(join(root, 'page'))
+  for (const file of ['server.js', 'snapshot.js', 'pirten-auto.py', 'ctl.sh', 'package.json']) {
+    copyFileSync(new URL(file, import.meta.url), join(root, file))
+  }
+  const { default: turnGuard } = await import(pathToFileURL(join(root, 'server.js')).href)
   const project = join(root, '项目 demo')
   const sessions = join(root, 'sessions', '2026', '01', '01')
   mkdirSync(join(project, '.git'), { recursive: true })
@@ -59,9 +67,11 @@ test('plugin starts one managed watcher, resumes once and stops on disable', asy
   Object.assign(process.env, { PATH: root + delimiter + original.PATH, HOME: root, USERPROFILE: root, CODEX_HOME: root })
   const logs = []
   const exits = []
+  const children = []
   const spawn = ChildProcess.prototype.spawn
   t.mock.method(ChildProcess.prototype, 'spawn', function (options) {
     const result = spawn.call(this, options)
+    children.push(this)
     exits.push(once(this, 'close'))
     return result
   })
@@ -74,6 +84,14 @@ test('plugin starts one managed watcher, resumes once and stops on disable', asy
     await waitUntil(() => logs.join('').includes('已开始监听'), 'watcher failed to start', logs)
     if (!logs.join('').includes('未找到 bash')) {
       assert.match(readFileSync(join(project, 'AGENTS.md'), 'utf8'), /magpie-turn-guard:pirten-handoff:start/)
+    }
+    if (interrupt) {
+      children[0].stdin.end()
+      await exits[0]
+      const css = readFileSync(join(root, 'page', 'listener.css'), 'utf8')
+      assert.match(css, /--guard-ready:0;/)
+      assert.match(css, /--guard-total:1;/)
+      assert.match(css, /--guard-result:8;/)
     }
     const started = new Date(Date.now() - 1000).toISOString()
     writeFileSync(join(project, 'HANDOFF.md'), '目标 已完成 验证 下一步 约束')
@@ -90,19 +108,27 @@ test('plugin starts one managed watcher, resumes once and stops on disable', asy
     await waitUntil(() => existsSync(calls), 'expected mock Codex invocation', logs)
     await delay(2200)
     assert.equal(readFileSync(calls, 'utf8').trim(), 'ran')
-    assert.equal(logs.filter(line => line.includes('已开始监听')).length, 1)
-    assert.ok(!logs.some(line => line.includes('失败') || line.includes('退出')), logs.join('\n'))
+    assert.equal(logs.filter(line => line.includes('已开始监听')).length, interrupt ? 2 : 1)
+    assert.equal(logs.filter(line => line.includes('监听退出')).length, interrupt ? 1 : 0)
+    const css = readFileSync(join(root, 'page', 'listener.css'), 'utf8')
+    assert.match(css, /--guard-ready:1;/)
+    assert.match(css, /--guard-result:1;/)
+    if (interrupt) {
+      children[1].stdin.end()
+      await exits[1]
+    }
   } finally {
     await turnGuard({}, {})
+    if (interrupt) await delay(2200)
     const results = await Promise.all(exits)
     for (const [key, value] of Object.entries(original)) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
     rmSync(root, { recursive: true, force: true, maxRetries: 10 })
-    assert.deepEqual(results, [[0, null]], logs.join('\n'))
+    assert.deepEqual(results, interrupt ? [[0, null], [0, null]] : [[0, null]], logs.join('\n'))
   }
-})
+}
 
 
 test('settings round-trip explicit aliases and group them with Pirten only', () => {

@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline'
 import { publish } from './snapshot.js'
 
 const watchers = new Map()
+const restartDelays = [2000, 5000, 15000, 30000, 60000]
 let lastResult = 0
 let resultTime = 0
 let heartbeat
@@ -45,7 +46,13 @@ function watcherMessage(entry, line) {
     return
   }
   console.log(entry.label, line)
-  if (line.includes('已开始监听')) entry.ready = true
+  if (line.includes('已开始监听')) {
+    entry.ready = true
+    entry.since = entry.runSince
+    if (lastLine === entry.index && lastResult === 8) {
+      lastResult = resultTime = lastLine = 0
+    }
+  }
   if (line.includes('续跑结束')) listenerStatus(1, entry)
   else if (line.includes('已请求打开 Codex')) listenerStatus(2, entry)
   else if (line.includes('启动失败')) listenerStatus(3, entry)
@@ -76,32 +83,52 @@ function selectedProjects(options) {
   return selected
 }
 
-function startWatcher(project, label, desktop) {
+function startWatcher(project, entry) {
   const extra = process.platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', join(homedir(), '.local/bin'),
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS', '/Applications/Codex.app/Contents/Resources']
   const script = fileURLToPath(new URL('./pirten-auto.py', import.meta.url))
-  const args = ['-I', '-u', script, '--managed']
-  if (desktop) args.push(desktop)
+  const args = ['-I', '-u', script, '--managed', '--watch-since-ms', String(entry.since)]
+  if (entry.desktop) args.push(entry.desktop)
   // Windows 安装的 Python 通常是 python.exe，而不是 python3。
   const python = process.platform === 'win32' ? 'python' : 'python3'
-  const child = spawn(python, [...args, project], {
-    cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
-    stdio: ['pipe', 'pipe', 'ignore'],
-  })
-  const entry = { child, label, desktop, ready: false, index: Number(label.split(" ").pop()) }
-  watchers.set(project, entry)
+  const started = Date.now()
+  entry.runSince = started
+  let child
+  try {
+    child = spawn(python, [...args, project], {
+      cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+  } catch {
+    restartWatcher(project, entry)
+    return
+  }
+  entry.child = child
   child.stdout.setEncoding('utf8')
   createInterface({ input: child.stdout }).on('line', line => {
     if (watchers.get(project) === entry) watcherMessage(entry, line)
   })
   child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
-  child.once('close', code => {
-    if (watchers.get(project) === entry) {
-      watchers.delete(project)
-      listenerStatus(lastResult === 5 && lastLine === entry.index ? 5 : 8, entry)
+  child.once('close', () => {
+    if (watchers.get(project) !== entry) return
+    if (entry.ready) {
+      // Keep the previous process start so a restart can find handoffs written during its outage.
+      if (Date.now() - started >= 60000) entry.failures = 0
     }
-    if (code) console.error(entry.label, '自动续跑监听退出，请检查项目、交接规则和本机环境')
+    restartWatcher(project, entry)
   })
+}
+
+function restartWatcher(project, entry) {
+  entry.child = null
+  entry.ready = false
+  const delay = restartDelays[Math.min(entry.failures++, restartDelays.length - 1)]
+  listenerStatus(lastResult === 5 && lastLine === entry.index ? 5 : 8, entry)
+  console.error(entry.label, '自动续跑监听退出，' + delay / 1000 + ' 秒后自动重启')
+  entry.restart = setTimeout(() => {
+    if (watchers.get(project) === entry) startWatcher(project, entry)
+  }, delay)
+  entry.restart.unref()
 }
 
 export default async function turnGuard(input, options = {}) {
@@ -113,11 +140,15 @@ export default async function turnGuard(input, options = {}) {
       entry.index = Number(entry.label.split(" ").pop())
     } else {
       watchers.delete(project)
-      entry.child.stdin.end()
+      clearTimeout(entry.restart)
+      entry.child?.stdin.end()
     }
   }
   for (const [project, label] of selected) {
-    if (!watchers.has(project)) startWatcher(project, label, desktop)
+    if (watchers.has(project)) continue
+    const entry = { label, desktop, ready: false, index: Number(label.split(" ").pop()), since: Date.now(), failures: 0 }
+    watchers.set(project, entry)
+    startWatcher(project, entry)
   }
   clearInterval(heartbeat)
   if (selected.size) {
